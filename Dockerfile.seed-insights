@@ -10,10 +10,14 @@
 # `InsightsSnapshot.maxAge`). A schedule slower than hourly publishes snapshots
 # that are already refused on arrival. */30 leaves one whole retry window.
 #
-# Unlike the other seed crons this image installs NOTHING: the whole
-# seed-insights import graph is Node builtins plus the files COPY'd below
-# (verified by resolving the graph, including the createRequire hop in
-# _seed-utils.mjs). No `npm ci`, no scripts/package.json — which also keeps
+# Unlike the other seed crons this image installs ONE package: the Anthropic
+# SDK, which seed-insights.mjs imports dynamically for the last provider of
+# its LLM chain (Claude). A static-import scan does not see that import, and
+# without the package the run fails at "Cannot find package
+# '@anthropic-ai/sdk'" only once every other provider has failed. The rest of
+# the import graph is Node builtins plus the files COPY'd below (verified by
+# resolving the graph, including the createRequire hop in _seed-utils.mjs).
+# No `npm ci`, no scripts/package.json — which also keeps
 # scripts/shared/package.json ("type":"module") as the nearest pjson for the
 # .js files under scripts/shared/, so COPY that directory whole rather than
 # cherry-picking files out of it. Dropping its package.json is not fatal here
@@ -25,7 +29,8 @@
 #   UPSTASH_REDIS_REST_URL
 #   UPSTASH_REDIS_REST_TOKEN
 #   OPENROUTER_API_KEY            (primary brief synthesizer)
-#   GROQ_API_KEY                  (last-resort fallback in the provider chain)
+#   GROQ_API_KEY                  (second in the provider chain)
+#   ANTHROPIC_API_KEY             (Claude, the last fallback of the chain)
 #   API_BASE_URL                  (host whose list-feed-digest warms the digest
 #                                  into the SAME Redis this cron writes)
 #   WORLDMONITOR_RELAY_KEY        (must match a value in that host's
@@ -42,6 +47,10 @@ WORKDIR /app
 # scripts/*.mjs are ESM by extension, but keep the root declaration so any
 # future .js added to scripts/ resolves the same way it does in the repo.
 RUN printf '{"type":"module","private":true}\n' > /app/package.json
+
+# The version scripts/package-lock.json resolves, so the cron and the relay run
+# the same SDK. --no-save leaves the package.json written above untouched.
+RUN npm install --no-save --omit=dev --ignore-scripts --no-audit --no-fund @anthropic-ai/sdk@0.91.1
 
 # Entry point + the modules it imports statically.
 COPY scripts/seed-insights.mjs ./scripts/
