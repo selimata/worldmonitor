@@ -464,7 +464,70 @@ async function readExistingInsights() {
 const INSIGHTS_FALLBACK_PRIMARY_MODEL = 'upstage/solar-pro4';
 const INSIGHTS_FALLBACK_BACKUP_MODEL = 'meta-llama/llama-4-maverick';
 
+// Claude (first-party API) leads the chain, as it does for the relay's
+// classifier (CLASSIFY_LLM_PROVIDERS in ais-relay.cjs). The other entries speak
+// the OpenAI chat shape over fetch; this one goes through the Anthropic SDK and
+// hands back that same shape, so everything after the transport — the empty and
+// too-short checks, the caller's gates, the resample, telemetry — is shared.
+//
+// Opus 5.5 always thinks and rejects sampling parameters: no temperature is
+// sent (so the resample differs by sampling alone), effort low keeps the
+// thinking short, and max_tokens carries headroom for it on top of the answer.
+const ANTHROPIC_INSIGHTS_MODEL = 'claude-opus-5-5';
+const ANTHROPIC_THINKING_HEADROOM_TOKENS = 4000;
+
+async function anthropicInsightsChat({ apiKey, model, systemPrompt, userPrompt, maxTokens, timeoutMs }) {
+  const { default: Anthropic } = await import('@anthropic-ai/sdk');
+  // withRetry owns the retries, inside the run's call budget.
+  const client = new Anthropic({ apiKey, timeout: timeoutMs, maxRetries: 0 });
+  let response;
+  try {
+    response = await client.messages.create({
+      model,
+      max_tokens: maxTokens + ANTHROPIC_THINKING_HEADROOM_TOKENS,
+      system: systemPrompt,
+      messages: [{ role: 'user', content: userPrompt }],
+      output_config: { effort: 'low' },
+    });
+  } catch (err) {
+    if (err instanceof Anthropic.APIConnectionTimeoutError) {
+      const timeoutErr = new Error('request timed out');
+      timeoutErr.name = 'TimeoutError';
+      throw timeoutErr;
+    }
+    if (err instanceof Anthropic.APIError && Number.isFinite(err.status)) {
+      const httpErr = new Error(`HTTP ${err.status}`);
+      // Auth, permission and bad-request answers do not change on a retry.
+      httpErr.nonRetryable = err.status >= 400 && err.status < 500 && err.status !== 429;
+      throw httpErr;
+    }
+    throw err;
+  }
+  // A refusal carries no brief: left empty, it falls through to the next provider.
+  const text = response.stop_reason === 'refusal'
+    ? ''
+    : response.content.filter((block) => block.type === 'text').map((block) => block.text).join('');
+  const promptTokens = response.usage?.input_tokens ?? 0;
+  const completionTokens = response.usage?.output_tokens ?? 0;
+  return {
+    model: response.model,
+    choices: [{ message: { content: text } }],
+    usage: {
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      total_tokens: promptTokens + completionTokens,
+    },
+  };
+}
+
 const LLM_PROVIDERS = [
+  {
+    name: 'anthropic',
+    envKey: 'ANTHROPIC_API_KEY',
+    model: ANTHROPIC_INSIGHTS_MODEL,
+    chat: anthropicInsightsChat,
+    timeout: 40_000,
+  },
   {
     name: 'ollama',
     envKey: 'OLLAMA_API_URL',
@@ -639,6 +702,13 @@ async function callLLM(headline, options = {}) {
       const resp = await withRetry(async () => {
         const usable = usableBudgetMs();
         if (usable <= 0) throw createLlmBudgetError('insights llm budget exhausted');
+        if (provider.chat) {
+          const body = await provider.chat({
+            apiKey: envVal, model, systemPrompt, userPrompt, maxTokens,
+            timeoutMs: Math.max(1, Math.min(provider.timeout, usable)),
+          });
+          return { json: async () => body };
+        }
         const response = await insightsFetch(apiUrl, {
           method: 'POST',
           headers: provider.headers(envVal),
