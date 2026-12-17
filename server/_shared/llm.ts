@@ -3,6 +3,13 @@ import { isModelUsable, isProviderAvailable, recordModelFailure, recordModelSucc
 import { sanitizeForPrompt } from './llm-sanitize.js';
 import { buildLlmCallEvent, deliverUsageEvents, type LlmCallEvent } from './usage';
 import {
+  ANTHROPIC_DEFAULT_MODEL,
+  ANTHROPIC_MESSAGES_URL,
+  anthropicChat,
+  anthropicChatStream,
+  type ChatCompletionBody,
+} from './llm-anthropic';
+import {
   DEEPSEEK_V4_FLASH_MODEL_PREFIX,
   GROQ_DEFAULT_MODEL,
   getLlmAttemptTimeoutMs,
@@ -42,6 +49,9 @@ const PROVIDER_CHAIN = [
   'openrouter-free-backup',
   'groq',
   'generic',
+  // Claude is the fallback of last resort: OpenRouter, then Groq, then this.
+  // It goes through the Anthropic SDK (./llm-anthropic), not the fetch below.
+  'anthropic',
 ] as const;
 
 export type LlmProviderName = typeof PROVIDER_CHAIN[number];
@@ -153,6 +163,18 @@ export function getProviderCredentials(
         ...(overrides.enableReasoning ? {} : { reasoning: { enabled: false } }),
         provider: OPENROUTER_PROVIDER_ROUTING,
       },
+    };
+  }
+
+  // Carries no headers: the SDK authenticates. apiUrl is here for the health
+  // gates, which key on its origin.
+  if (provider === 'anthropic') {
+    const apiKey = (process.env.ANTHROPIC_API_KEY || '').trim();
+    if (!apiKey) return null;
+    return {
+      apiUrl: ANTHROPIC_MESSAGES_URL,
+      model: overrides.model || ANTHROPIC_DEFAULT_MODEL,
+      headers: {},
     };
   }
 
@@ -480,6 +502,36 @@ export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<U
 
         let hasContent = false;
         try {
+          if (providerName === 'anthropic') {
+            const out = await anthropicChatStream({
+              apiKey: (process.env.ANTHROPIC_API_KEY || '').trim(),
+              model: creds.model,
+              messages,
+              maxTokens,
+              timeoutMs,
+              signal: activeController.signal,
+            }, (delta) => {
+              hasContent = true;
+              emit({ delta });
+            });
+            clearTimeout(timeoutId);
+            if (!out.ok) {
+              console.warn(`[llm-stream:${providerName}] HTTP ${out.status} model=${creds.model} body=${out.body}`);
+              recordModelFailure(creds.apiUrl, creds.model, out.status, out.body);
+              record(false, `http_${out.status}`);
+              continue;
+            }
+            recordModelSuccess(creds.apiUrl, creds.model);
+            if (hasContent) {
+              record(true);
+              emit({ done: true });
+              await closeAndFlush();
+              return;
+            }
+            record(false, 'empty');
+            continue;
+          }
+
           const resp = await fetch(creds.apiUrl, {
             method: 'POST',
             headers: { ...creds.headers, 'User-Agent': CHROME_UA },
@@ -693,45 +745,62 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
       };
 
       try {
-        const resp = await fetch(creds.apiUrl, {
-          method: 'POST',
-          headers: { ...creds.headers, 'User-Agent': CHROME_UA },
-          body: JSON.stringify({
-            ...creds.extraBody,
+        let data: ChatCompletionBody;
+        if (providerName === 'anthropic') {
+          const out = await anthropicChat({
+            apiKey: (process.env.ANTHROPIC_API_KEY || '').trim(),
             model: creds.model,
             messages,
-            temperature,
-            max_tokens: maxTokens,
-          }),
-          // #5246: DeepSeek V4 Flash is bimodal — healthy calls finish near 2s,
-          // while stalled calls hang to the old 25s clamp. Cut only this model's
-          // dead tail so the existing provider chain can reach its fallback.
-          signal: AbortSignal.timeout(attemptTimeoutMs),
-        });
+            maxTokens,
+            timeoutMs: attemptTimeoutMs,
+          });
+          if (!out.ok) {
+            console.warn(`[llm:${providerName}] HTTP ${out.status} model=${creds.model} body=${out.body}`);
+            recordModelFailure(creds.apiUrl, creds.model, out.status, out.body);
+            record(false, { reason: `http_${out.status}` });
+            if (forcedProvider) return null;
+            continue;
+          }
+          recordModelSuccess(creds.apiUrl, creds.model);
+          data = out.data;
+        } else {
+          const resp = await fetch(creds.apiUrl, {
+            method: 'POST',
+            headers: { ...creds.headers, 'User-Agent': CHROME_UA },
+            body: JSON.stringify({
+              ...creds.extraBody,
+              model: creds.model,
+              messages,
+              temperature,
+              max_tokens: maxTokens,
+            }),
+            // #5246: DeepSeek V4 Flash is bimodal — healthy calls finish near 2s,
+            // while stalled calls hang to the old 25s clamp. Cut only this model's
+            // dead tail so the existing provider chain can reach its fallback.
+            signal: AbortSignal.timeout(attemptTimeoutMs),
+          });
 
-        if (!resp.ok) {
-          // Log a bounded body slice (like the stream path already does) —
-          // region-403s and provider errors are undiagnosable from the
-          // status code alone (#4944 U7). Bounded READ, not just bounded
-          // log: never consume a huge/slow error body before falling back.
-          const errBody = await readBoundedErrorBody(resp, 300).catch(() => '');
-          console.warn(`[llm:${providerName}] HTTP ${resp.status} model=${creds.model} body=${errBody}`);
-          // The body already told us whether the MODEL was rejected; feeding it
-          // back is what stops the next request re-sending the prompt.
-          recordModelFailure(creds.apiUrl, creds.model, resp.status, errBody);
-          record(false, { reason: `http_${resp.status}` });
-          if (forcedProvider) return null;
-          continue;
+          if (!resp.ok) {
+            // Log a bounded body slice (like the stream path already does) —
+            // region-403s and provider errors are undiagnosable from the
+            // status code alone (#4944 U7). Bounded READ, not just bounded
+            // log: never consume a huge/slow error body before falling back.
+            const errBody = await readBoundedErrorBody(resp, 300).catch(() => '');
+            console.warn(`[llm:${providerName}] HTTP ${resp.status} model=${creds.model} body=${errBody}`);
+            // The body already told us whether the MODEL was rejected; feeding it
+            // back is what stops the next request re-sending the prompt.
+            recordModelFailure(creds.apiUrl, creds.model, resp.status, errBody);
+            record(false, { reason: `http_${resp.status}` });
+            if (forcedProvider) return null;
+            continue;
+          }
+
+          // Provider acceptance is the model-health signal. Output validation,
+          // token limits, and content policy are separate application concerns.
+          recordModelSuccess(creds.apiUrl, creds.model);
+
+          data = (await resp.json()) as ChatCompletionBody;
         }
-
-        // Provider acceptance is the model-health signal. Output validation,
-        // token limits, and content policy are separate application concerns.
-        recordModelSuccess(creds.apiUrl, creds.model);
-
-        const data = (await resp.json()) as {
-          choices?: Array<{ message?: { content?: string }; finish_reason?: string | null }>;
-          usage?: { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number };
-        };
         const tokensExtra = {
           tokensTotal: data.usage?.total_tokens ?? 0,
           tokensPrompt: data.usage?.prompt_tokens ?? 0,

@@ -464,8 +464,9 @@ async function readExistingInsights() {
 const INSIGHTS_FALLBACK_PRIMARY_MODEL = 'upstage/solar-pro4';
 const INSIGHTS_FALLBACK_BACKUP_MODEL = 'meta-llama/llama-4-maverick';
 
-// Claude (first-party API) leads the chain, as it does for the relay's
-// classifier (CLASSIFY_LLM_PROVIDERS in ais-relay.cjs). The other entries speak
+// Claude (first-party API) closes the chain — OpenRouter, then Groq, then this —
+// as it does for the relay's classifier (CLASSIFY_LLM_PROVIDERS in
+// ais-relay.cjs) and server/_shared/llm.ts. The other entries speak
 // the OpenAI chat shape over fetch; this one goes through the Anthropic SDK and
 // hands back that same shape, so everything after the transport — the empty and
 // too-short checks, the caller's gates, the resample, telemetry — is shared.
@@ -521,13 +522,6 @@ async function anthropicInsightsChat({ apiKey, model, systemPrompt, userPrompt, 
 }
 
 const LLM_PROVIDERS = [
-  {
-    name: 'anthropic',
-    envKey: 'ANTHROPIC_API_KEY',
-    model: ANTHROPIC_INSIGHTS_MODEL,
-    chat: anthropicInsightsChat,
-    timeout: 40_000,
-  },
   {
     name: 'ollama',
     envKey: 'OLLAMA_API_URL',
@@ -585,6 +579,13 @@ const LLM_PROVIDERS = [
     // reasoning_effort, and the API rejects "none" (low|medium|high only).
     extraBody: { reasoning_effort: 'low' },
     timeout: 15_000,
+  },
+  {
+    name: 'anthropic',
+    envKey: 'ANTHROPIC_API_KEY',
+    model: ANTHROPIC_INSIGHTS_MODEL,
+    chat: anthropicInsightsChat,
+    timeout: 40_000,
   },
 ];
 

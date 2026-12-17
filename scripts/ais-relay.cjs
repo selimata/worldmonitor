@@ -3964,7 +3964,8 @@ function classifyCacheKey(title) {
 // Order mirrors server/_shared/llm.ts: paid OpenRouter, two fixed free
 // OpenRouter variants, then Groq.
 /**
- * Claude (first-party API) as the primary classify/translate transport. The
+ * Claude (first-party API) as the last classify/translate transport, after
+ * OpenRouter and Groq. The
  * other entries speak the OpenAI chat shape over raw https; this one goes
  * through the SDK already used by the widget agent, so providers that carry
  * `chat` are called directly and the OpenAI-shaped transport is skipped.
@@ -3996,12 +3997,6 @@ async function anthropicChat({ system, user, maxTokens, timeout }) {
 }
 
 const CLASSIFY_LLM_PROVIDERS = [
-  {
-    name: 'anthropic',
-    envKey: 'ANTHROPIC_API_KEY',
-    chat: anthropicChat,
-    timeout: 45000,
-  },
   {
     name: 'ollama',
     envKey: 'OLLAMA_API_URL',
@@ -4055,6 +4050,12 @@ const CLASSIFY_LLM_PROVIDERS = [
     // Verified 2026-11-13: low effort → 50/50 parsed, ~400 reasoning tokens.
     extraBody: { reasoning_effort: 'low' },
     timeout: 30000,
+  },
+  {
+    name: 'anthropic',
+    envKey: 'ANTHROPIC_API_KEY',
+    chat: anthropicChat,
+    timeout: 45000,
   },
 ];
 
