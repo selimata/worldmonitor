@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { parseCountryBriefSources } from '../server/worldmonitor/intelligence/v1/get-country-intel-brief.ts';
+import { normalizeBriefHeadings, parseCountryBriefSources } from '../server/worldmonitor/intelligence/v1/get-country-intel-brief.ts';
 
 describe('country intel brief source parsing', () => {
   it('parses bounded structured source lines from the context snapshot', () => {
@@ -28,5 +28,30 @@ describe('country intel brief source parsing', () => {
         publishedAt: '',
       },
     ]);
+  });
+});
+
+describe('country intel brief heading normalization', () => {
+  it('unwraps markdown around whole-line headings and leaves the rest alone', () => {
+    const input = [
+      '**SITUATION NOW**',
+      'Text with **bold** inside [1].',
+      '## WHAT THIS MEANS FOR HU',
+      '• **Ceyhan Port**: flows cut — 12%',
+      '**KEY RISKS:**',
+      'OUTLOOK',
+      'NEXT 24H: one sentence',
+      '**WATCH ITEMS**  ',
+    ].join('\n');
+    assert.equal(normalizeBriefHeadings(input), [
+      'SITUATION NOW',
+      'Text with **bold** inside [1].',
+      'WHAT THIS MEANS FOR HU',
+      '• **Ceyhan Port**: flows cut — 12%',
+      'KEY RISKS',
+      'OUTLOOK',
+      'NEXT 24H: one sentence',
+      'WATCH ITEMS',
+    ].join('\n'));
   });
 });

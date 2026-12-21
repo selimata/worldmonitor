@@ -85,6 +85,20 @@ export function parseCountryBriefSources(contextSnapshot: string): CountryIntelB
   return out;
 }
 
+/**
+ * The brief format is plain-text section headings (SITUATION NOW, KEY RISKS…).
+ * Claude tends to wrap them in markdown bold or a `##` prefix; clients print
+ * the heading verbatim, so the markers showed up on screen. Only whole-line
+ * all-caps headings are unwrapped — the bold subject of a bullet is part of
+ * the format and stays.
+ */
+export function normalizeBriefHeadings(brief: string): string {
+  return brief.replace(
+    /^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?([A-Z][A-Z0-9 &/'’-]*?):?(?:\*\*|__)?:?[ \t]*$/gm,
+    (line, heading: string) => (/^\s*(#|\*\*|__)/.test(line) ? heading : line),
+  );
+}
+
 export async function getCountryIntelBrief(
   ctx: ServerContext,
   req: GetCountryIntelBriefRequest,
@@ -277,6 +291,9 @@ Rules:
   }
 
   if (!result) return empty;
+  // Applied on the way out, not before caching, so entries cached before this
+  // existed are cleaned too.
+  result = { ...result, brief: normalizeBriefHeadings(result.brief ?? '') };
   if (!isPremium) {
     // Shared entries carry server-derived sources; never backfill them with
     // this caller's parsed context (the brief text didn't see it).
