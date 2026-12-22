@@ -1183,6 +1183,7 @@
       "scripts/package-lock.json",
       "scripts/package.json",
       "scripts/seed-earthquakes.mjs",
+      "scripts/seismology/emsc-geojson.mjs",
       "scripts/seismology/nrcan-atom.mjs"
     ],
     "cronSchedule": "*/5 * * * *",

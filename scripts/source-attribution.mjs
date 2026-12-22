@@ -381,6 +381,12 @@ const PROVIDER_OVERRIDES = {
     attribution: 'Contains information licensed under the Open Government Licence – British Columbia. BC Wildfire Service, Current Fire Locations (PROT_CURRENT_FIRE_PNTS_SP), Government of British Columbia. https://catalogue.data.gov.bc.ca/dataset/bc-wildfire-fire-locations-current. Evidence: https://www2.gov.bc.ca/gov/content/data/policy-standards/data-policies/open-data/open-government-licence-bc and https://open.canada.ca/data/en/dataset/2790e3f7-6395-4230-8545-04efb5a18800',
     status: 'reviewed',
   },
+  'www.seismicportal.eu': {
+    provider: 'EMSC-CSEM SeismicPortal',
+    license: 'Creative Commons Attribution 4.0 International (CC BY 4.0), including commercial use',
+    attribution: 'Credit: EMSC-CSEM SeismicPortal, https://www.seismicportal.eu. Terms: https://www.seismicportal.eu/terms.html',
+    status: 'reviewed',
+  },
   'www.earthquakescanada.nrcan.gc.ca': {
     provider: 'Earthquakes Canada (NRCan)',
     license: 'Earthquakes Canada citation terms; live Atom redistribution not explicitly granted (historical catalogues on the Open Government Portal are OGL-Canada)',
@@ -856,7 +862,10 @@ const PROVIDER_OVERRIDES = {
 // a provider-bearing override a separate, explicit lifecycle event instead of
 // something `--write` can silently normalize into the manifest.
 export const PROVIDER_IDENTITY_REVIEW = Object.freeze({
-  sha256: '8243b97c1956730b96481593d2c80cd5876a54129764331575e7629e5fabfdac',
+  // 2026-12-21: add EMSC-CSEM SeismicPortal (www.seismicportal.eu) for
+  // earthquakes, as upstream did in PR #12724; its terms page grants CC BY 4.0,
+  // commercial use included.
+  sha256: '7259109a97a153b23fb40aa5e6fff6a08e1a211648b0688e1fc9473aca1be5d1',
   reason: 'Register the two hosts introduced by moving the cache off managed Upstash onto a self-hosted Redis. backboard.railway.app is Railway\'s GraphQL control plane, reached only by the provisioning and cutover scripts that stand up that Redis. redis-rest.railway.internal is the private-network address of this project\'s own REST proxy in front of it — it carries the cache, so every value behind it is already attributed to the upstream provider that produced it. Both are excluded, so neither adds an external provider; they are named because control-plane and first-party transport hosts have no suffix rule that reaches them. Prior epoch: register world-monitor-app.vercel.app as first-party, since the broadcast push hook posts to its /api/push/send and the `.worldmonitor.app` suffix rule cannot reach a vercel.app domain. Epoch before that: keep Toronto Police Service C4S live-dispatch on services.arcgis.com distinct from Toronto Police Service Open Data on data.tps.ca and www.tps.ca, so live CAD is not catalogued as Open Data / geopolitics.',
   // A URL cited here is scanned like any other: this file sits inside
   // SOURCE_ROOTS, so citing a host that is not already a registered source

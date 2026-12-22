@@ -134,6 +134,7 @@ const SOURCE_DOMAIN_OVERRIDES = new Map([
   ['disrupt-africa.com', 'technology'],
   ['Element84 Earth Search STAC', 'environment'],
   ['Earthquakes Canada (NRCan)', 'environment'],
+  ['EMSC-CSEM SeismicPortal', 'environment'],
   ['en.sge.com.cn', 'finance'],
   ['Environment and Climate Change Canada (ECCC)', 'environment'],
   ['SEC EDGAR Full-Text Search', 'finance'],

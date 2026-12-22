@@ -11,6 +11,7 @@ import { loadEnvFile, CHROME_UA, runSeed } from './_seed-utils.mjs';
 import {
   EARTHQUAKES_MAX_CONTENT_AGE_MIN,
   NRCAN_ATOM_URL,
+  addEmscOnlyEarthquakes,
   earthquakesAfterPublish,
   earthquakesContentMeta,
   earthquakesPublishTransform,
@@ -18,6 +19,7 @@ import {
   fetchNrcanAtom,
   parseUsgsGeojson,
 } from './seismology/nrcan-atom.mjs';
+import { fetchEmscCatalog } from './seismology/emsc-geojson.mjs';
 
 loadEnvFile(import.meta.url);
 
@@ -89,15 +91,36 @@ async function fetchUsgs(fetchFn) {
   return parseUsgsGeojson(await resp.json());
 }
 
+// EMSC only adds events, so its failure is logged and nothing else changes: the
+// run publishes the USGS/NRCan result it would have published without EMSC, with
+// the same health state.
+async function fetchEmscOrNull() {
+  try {
+    return await fetchEmscCatalog({ fetchFn: globalThis.fetch });
+  } catch (err) {
+    console.warn(`[earthquakes] EMSC skipped: ${err?.message || err}`);
+    return null;
+  }
+}
+
 async function fetchEarthquakes() {
   const cache = new Map();
-  const merged = await fetchMergedEarthquakes({
-    fetchUsgs: () => fetchUsgs(globalThis.fetch),
-    fetchNrcan: () => fetchNrcanAtom({ fetchFn: globalThis.fetch, cache, url: NRCAN_ATOM_URL }),
-  });
+  const [merged, emsc] = await Promise.all([
+    fetchMergedEarthquakes({
+      fetchUsgs: () => fetchUsgs(globalThis.fetch),
+      fetchNrcan: () => fetchNrcanAtom({ fetchFn: globalThis.fetch, cache, url: NRCAN_ATOM_URL }),
+    }),
+    fetchEmscOrNull(),
+  ]);
+  // With USGS down every EMSC event would look unlisted, and each would change
+  // its id once USGS answered again. Add EMSC only beside a live USGS feed.
+  const usgsOk = !merged._failedSources.includes('usgs');
+  const earthquakes = emsc && usgsOk
+    ? addEmscOnlyEarthquakes(merged.earthquakes, emsc.earthquakes)
+    : merged.earthquakes;
   return {
     ...merged,
-    earthquakes: merged.earthquakes.map(enrichWithTestSite),
+    earthquakes: earthquakes.map(enrichWithTestSite),
   };
 }
 
@@ -113,7 +136,7 @@ export function declareRecords(data) {
 runSeed('seismology', 'earthquakes', CANONICAL_KEY, fetchEarthquakes, {
   validateFn: validate,
   ttlSeconds: CACHE_TTL,
-  sourceVersion: 'usgs-4.5-week-nrcan-atom-v1',
+  sourceVersion: 'usgs-4.5-week-nrcan-atom-emsc-v1',
   declareRecords,
   schemaVersion: 1,
   maxStaleMin: 30,

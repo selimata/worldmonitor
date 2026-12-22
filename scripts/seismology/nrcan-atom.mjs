@@ -165,7 +165,7 @@ export function parseNrcanAtom(xml) {
   return { earthquakes, feedUpdatedAt, newestAt, oldestAt };
 }
 
-async function readBoundedText(response, maxBytes) {
+export async function readBoundedText(response, maxBytes) {
   const advertisedLength = Number(response.headers?.get?.('content-length'));
   if (Number.isFinite(advertisedLength) && advertisedLength > maxBytes) {
     throw new Error('RESPONSE_TOO_LARGE');
@@ -381,6 +381,39 @@ export function mergeEarthquakeFeeds(usgsEvents = [], nrcanEvents = [], nowMs = 
     ...usgs,
     ...nrcan.filter((_eq, index) => !duplicateNrcan.has(index)),
   ];
+}
+
+// EMSC (fork addition, 2026-12-21). Upstream reconciles EMSC revisions with stored
+// provider snapshots; this fork only ADDS the EMSC events no other agency lists,
+// and keeps the USGS/NRCan part of the payload exactly as it was.
+//
+// An EMSC event counts as already listed when any published event lies within
+// 60 s and 300 km of it, whatever the magnitude. That is deliberately wider than
+// the cross-agency rule above: a missed EMSC-only event costs nothing, a
+// duplicate would double-count in the risk scores and the disaster signals.
+// (One week replayed on 2026-12-21: 113 EMSC events, 101 listed by USGS, all 101
+// within 10 s / 100 km / 0.5 magnitude.)
+export const EMSC_LISTED_TIME_MS = 60_000;
+export const EMSC_LISTED_DISTANCE_KM = 300;
+// EMSC publishes minutes ahead of USGS. Without a hold, a quake would first
+// appear under its EMSC id and then switch to the USGS id, and consumers keyed
+// by id (the M6.5+ cross-source signal) would see two events.
+export const EMSC_ONLY_HOLD_MS = 60 * 60 * 1000;
+
+export function addEmscOnlyEarthquakes(merged = [], emscEvents = [], nowMs = Date.now()) {
+  if (!Array.isArray(emscEvents) || emscEvents.length === 0) return merged;
+  const claimedIds = new Set(merged.map(identityFromId).filter(Boolean));
+  const additions = [];
+  for (const eq of uniquePublishableById(emscEvents, nowMs, claimedIds)) {
+    if (eq.source !== 'emsc') continue;
+    if (nowMs - eq.occurredAt < EMSC_ONLY_HOLD_MS) continue;
+    const listed = merged.some((other) => (
+      Math.abs(other.occurredAt - eq.occurredAt) <= EMSC_LISTED_TIME_MS
+      && haversineDistanceKm(other, eq) <= EMSC_LISTED_DISTANCE_KM
+    ));
+    if (!listed) additions.push(eq);
+  }
+  return additions.length ? [...merged, ...additions] : merged;
 }
 
 export async function fetchMergedEarthquakes({ fetchUsgs, fetchNrcan, nowMs = Date.now() }) {
