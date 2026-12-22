@@ -275,6 +275,8 @@ describe('resilience runtime manifest gateway auth', () => {
         '/api/seismology/v1/list-earthquakes',
         '/api/unrest/v1/list-unrest-events',
         '/api/infrastructure/v1/list-internet-outages',
+        '/api/wildfire/v1/list-fire-detections',
+        '/api/conflict/v1/list-ucdp-events',
         '/api/leads/v1/submit-contact',
         '/api/leads/v1/register-interest',
       ],

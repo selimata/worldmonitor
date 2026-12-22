@@ -450,12 +450,15 @@ export const PUBLIC_NO_AUTH_RPC_PATHS = new Set<string>([
   '/api/resilience/v1/get-runtime-manifest',
   '/api/seismology/v1/list-earthquakes',
   '/api/unrest/v1/list-unrest-events',
-  // Fork: the iOS map polls this seeded, caller-invariant layer every 10 s and
-  // sends its anonymous session key with each call. As a keyed non-public GET
-  // the response went out `private`, so the CDN never stored it and every poll
-  // ran the function. Public here lets the CDN answer the poll (and its
-  // If-None-Match) instead. The data is Cloudflare Radar's public outage feed.
+  // Fork: the iOS map polls these seeded, caller-invariant layers every 10 s
+  // and sends its anonymous session key with each call. As keyed non-public
+  // GETs the responses went out `private`, so the CDN never stored them and
+  // every poll ran the function. Public here lets the CDN answer the poll (and
+  // its If-None-Match) instead. All three are public-source feeds: Cloudflare
+  // Radar outages, NASA FIRMS fire detections, UCDP conflict events.
   '/api/infrastructure/v1/list-internet-outages',
+  '/api/wildfire/v1/list-fire-detections',
+  '/api/conflict/v1/list-ucdp-events',
   // Lead-capture RPCs serve ANONYMOUS prospects by definition: the /pro
   // marketing page contact form and the waitlist/desktop signup both POST
   // without a wms_ session or API key (see pro-test/src/App.tsx onSubmit and

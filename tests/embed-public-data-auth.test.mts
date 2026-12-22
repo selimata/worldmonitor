@@ -26,7 +26,7 @@ function makeGateway() {
     })),
     {
       method: 'GET',
-      path: '/api/conflict/v1/list-ucdp-events',
+      path: '/api/conflict/v1/list-iran-events',
       handler: async () => new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
@@ -41,7 +41,7 @@ describe('embed public data auth', () => {
       assert.equal(PUBLIC_NO_AUTH_RPC_PATHS.has(path), true, `${path} must stay anonymous for cross-site embeds`);
     }
     assert.equal(PUBLIC_NO_AUTH_RPC_PATHS.has('/api/bootstrap'), false, 'bootstrap must not be public wholesale');
-    assert.equal(PUBLIC_NO_AUTH_RPC_PATHS.has('/api/conflict/v1/list-ucdp-events'), false, 'nearby conflict RPCs remain gated');
+    assert.equal(PUBLIC_NO_AUTH_RPC_PATHS.has('/api/conflict/v1/list-iran-events'), false, 'nearby conflict RPCs remain gated');
   });
 
   it('lets anonymous iframe requests reach embed RPC handlers while nearby RPCs stay gated', async () => {
@@ -54,7 +54,7 @@ describe('embed public data auth', () => {
       assert.equal(res.status, 200, `${path} should not require wm-session in an embed iframe`);
     }
 
-    const gated = await gateway(new Request('https://worldmonitor.app/api/conflict/v1/list-ucdp-events', {
+    const gated = await gateway(new Request('https://worldmonitor.app/api/conflict/v1/list-iran-events', {
       headers: { Origin: 'https://worldmonitor.app' },
     }));
     assert.equal(gated.status, 401);
