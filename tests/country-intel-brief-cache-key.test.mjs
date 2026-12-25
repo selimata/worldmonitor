@@ -8,6 +8,9 @@ import {
   includesCountryTerm,
   includesCountryCodeToken,
   matchesCountry,
+  resolveBriefLanguage,
+  briefLanguageRule,
+  BRIEF_LANGUAGES,
 } from '../server/worldmonitor/intelligence/v1/_country-brief-context.ts';
 
 describe('country intel brief cache key derivation', () => {
@@ -54,6 +57,33 @@ describe('country intel brief cache key derivation', () => {
     assert.notEqual(mk('aaaaaaaaaaaaaaaa', 'deadbeef'), mk('aaaaaaaaaaaaaaaa', ''), 'framework must personalize the key');
     assert.ok(mk('aaaaaaaaaaaaaaaa', '').startsWith('ci-sebuf:v5:FR:en:aaaaaaaaaaaaaaaa'));
     assert.ok(!mk('aaaaaaaaaaaaaaaa', '').includes(':shared'));
+  });
+});
+
+describe('brief language', () => {
+  it('folds a lang tag onto the closed list, English for anything else', () => {
+    assert.equal(resolveBriefLanguage('tr'), 'tr');
+    assert.equal(resolveBriefLanguage('pt-BR'), 'pt-br');
+    assert.equal(resolveBriefLanguage('zh_Hans'), 'zh-hans');
+    assert.equal(resolveBriefLanguage(null), 'en');
+    assert.equal(resolveBriefLanguage(''), 'en');
+    // Unlisted or invented tags must not mint their own cache key.
+    for (const tag of ['ja', 'xx', 'tr-tr', 'constructor', '__proto__', 'a'.repeat(40)]) {
+      assert.equal(resolveBriefLanguage(tag), 'en', `${tag} should read English`);
+    }
+  });
+
+  it('English adds no rule; every other language names itself and keeps the markers', () => {
+    assert.equal(briefLanguageRule('en'), '');
+    assert.equal(briefLanguageRule('xx'), '');
+    for (const [lang, name] of Object.entries(BRIEF_LANGUAGES)) {
+      if (lang === 'en') continue;
+      const rule = briefLanguageRule(lang);
+      assert.ok(rule.startsWith('\n- '), `${lang}: rule must continue the Rules list`);
+      assert.ok(rule.includes(`Write the brief in ${name}`), `${lang}: names the language`);
+      assert.match(rule, /NEXT 24H, NEXT 48H and NEXT 72H/, `${lang}: labels stay as markers`);
+      assert.match(rule, /in English capital letters/, `${lang}: headings stay as markers`);
+    }
   });
 });
 

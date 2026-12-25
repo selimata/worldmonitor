@@ -12,15 +12,23 @@ import { verifyCitationIndexes, checkLeadGrounding } from '../../../../shared/br
 import { isCallerPremium } from '../../../_shared/premium-check';
 import { sanitizeForPrompt } from '../../../_shared/llm-sanitize.js';
 import { ENERGY_SPINE_KEY_PREFIX } from '../../../_shared/cache-keys';
-import { deriveCountryIntelCacheKey, fetchSharedCountryContext } from './_country-brief-context';
+import {
+  briefLanguageRule,
+  deriveCountryIntelCacheKey,
+  fetchSharedCountryContext,
+  resolveBriefLanguage,
+} from './_country-brief-context';
 
 const INTEL_CACHE_TTL = 21600;
 
 // Anonymous cache keys are minted from caller-controlled inputs, so both
-// dimensions must be bounded: ISO-2 country code and a well-formed BCP-47-ish
-// lang tag. Anything else gets the empty response / the 'en' brief.
+// dimensions must be bounded: ISO-2 country code and a listed brief language
+// (resolveBriefLanguage). Anything else gets the empty response / the 'en' brief.
 const COUNTRY_CODE_RE = /^[A-Za-z]{2}$/;
-const LANG_RE = /^[a-z]{2}(-[a-z]{2})?$/;
+// Output budget. The same brief runs to more tokens outside English (Russian,
+// Arabic, Korean), and a cut-off brief loses its OUTLOOK and WATCH ITEMS.
+const MAX_TOKENS_EN = 1100;
+const MAX_TOKENS_TRANSLATED = 1800;
 
 function cleanSourceText(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
@@ -126,8 +134,7 @@ export async function getCountryIntelBrief(
   let lang = 'en';
   try {
     const url = new URL(ctx.request.url);
-    const rawLang = (url.searchParams.get('lang') || 'en').toLowerCase();
-    lang = LANG_RE.test(rawLang) ? rawLang : 'en';
+    lang = resolveBriefLanguage(url.searchParams.get('lang'));
     if (isPremium) {
       // MCP sends `context` in the signed POST body; the gateway promotes scalar
       // body fields into query params before this generated GET handler runs.
@@ -142,6 +149,12 @@ export async function getCountryIntelBrief(
   empty.sources = sources;
 
   const frameworkRaw = isPremium && typeof req.framework === 'string' ? req.framework.slice(0, 2000) : '';
+  // A premium caller that sends neither context nor a framework asks for
+  // exactly the shared brief (the Discover country page does: it calls with an
+  // API key and no context). It used to get a prompt with no news at all, and
+  // a brief that said so; it now reads the same digest-grounded entry anonymous
+  // callers share, which also saves writing it twice.
+  const personalized = isPremium && Boolean(contextSnapshot || frameworkRaw);
 
   // Fetch energy mix early so its data-year can be included in the cache key.
   // This ensures cached briefs are invalidated when OWID publishes updated annual
@@ -170,7 +183,7 @@ export async function getCountryIntelBrief(
   const cacheKey = deriveCountryIntelCacheKey({
     countryCode: req.countryCode.toUpperCase(),
     lang,
-    isPremium,
+    isPremium: personalized,
     contextHash: contextSnapshot ? contextHashFull.slice(0, 16) : 'base',
     frameworkHash: frameworkRaw ? frameworkHashFull.slice(0, 8) : '',
     energyYear,
@@ -210,16 +223,17 @@ Rules:
 - If no infrastructure context is provided, use named economic sectors or companies instead.
 - Be specific. Avoid generic phrases like "supply chain disruption risk".
 - If "Brief source articles" are provided, cite supporting claims with bracket markers like [1] or [2]. Do not invent source numbers or URLs.
-- No speculation beyond what data supports.${lang === 'fr' ? '\n- IMPORTANT: You MUST respond ENTIRELY in French language.' : ''}`;
+- No speculation beyond what data supports.${briefLanguageRule(lang)}`;
 
   let result: GetCountryIntelBriefResponse | null = null;
   try {
     result = await cachedFetchJson<GetCountryIntelBriefResponse>(cacheKey, INTEL_CACHE_TTL, async () => {
       // Grounding is resolved inside the fetcher so shared-path callers pay
       // the digest read only on a cache miss (once per country+lang per TTL).
+      // Whoever sent no context of their own is grounded on the digest.
       let promptContext = contextSnapshot;
       let entrySources = sources;
-      if (!isPremium) {
+      if (!contextSnapshot) {
         const shared = await fetchSharedCountryContext(req.countryCode.toUpperCase());
         promptContext = shared.contextSnapshot;
         entrySources = shared.sources;
@@ -246,7 +260,7 @@ Rules:
           { role: 'user', content: userPromptParts.join('\n\n') },
         ],
         temperature: 0.4,
-        maxTokens: 1100,
+        maxTokens: lang === 'en' ? MAX_TOKENS_EN : MAX_TOKENS_TRANSLATED,
         timeoutMs: UPSTREAM_TIMEOUT_MS,
         systemAppend: frameworkRaw || undefined,
         stage: 'country-intel-brief',
@@ -294,9 +308,9 @@ Rules:
   // Applied on the way out, not before caching, so entries cached before this
   // existed are cleaned too.
   result = { ...result, brief: normalizeBriefHeadings(result.brief ?? '') };
-  if (!isPremium) {
-    // Shared entries carry server-derived sources; never backfill them with
-    // this caller's parsed context (the brief text didn't see it).
+  if (!contextSnapshot) {
+    // Digest-grounded entries carry server-derived sources; never backfill
+    // them with this caller's parsed context (the brief text didn't see it).
     return { ...result, sources: Array.isArray(result.sources) ? result.sources : [] };
   }
   return {

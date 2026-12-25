@@ -1789,6 +1789,66 @@ describe('country intel brief caching behavior', { concurrency: 1 }, () => {
     }
   });
 
+  it('premium callers without context read the shared digest-grounded brief, per language', async () => {
+    // The Discover country page calls with an API key and no context. It used
+    // to get a prompt with no news at all, and a brief that said so.
+    const { module, cleanup } = await importCountryIntelBrief({ premium: true });
+    const restoreEnv = withEnv(INTEL_TEST_ENV);
+    const originalFetch = globalThis.fetch;
+
+    const store = new Map();
+    store.set('news:digest:v1:full:en', JSON.stringify({
+      categories: {
+        conflict: {
+          items: [
+            { title: 'Israel announces new security framework', source: 'Reuters', link: 'https://example.com/il-1', pubDate: '2026-07-05T06:00:00.000Z' },
+            { title: 'Unrelated commodity report', source: 'Bloomberg', link: 'https://example.com/other' },
+          ],
+        },
+      },
+    }));
+    const setKeys = [];
+    const userPrompts = [];
+    const counters = { groqCalls: 0 };
+    installIntelFetchMock({ store, setKeys, userPrompts, counters });
+    const systemPrompts = [];
+    const mocked = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      if (String(url).includes('/chat/completions')) {
+        systemPrompts.push(JSON.parse(String(init.body || '{}')).messages?.[0]?.content || '');
+      }
+      return mocked(url, init);
+    };
+
+    try {
+      const req = { countryCode: 'IL' };
+      const base = 'https://example.com/api/intelligence/v1/get-country-intel-brief?country_code=IL';
+      const en = await module.getCountryIntelBrief(makeCtx(base), req);
+      const enAgain = await module.getCountryIntelBrief(makeCtx(`${base}&lang=en`), req);
+      const tr = await module.getCountryIntelBrief(makeCtx(`${base}&lang=tr`), req);
+      const unknown = await module.getCountryIntelBrief(makeCtx(`${base}&lang=xx`), req);
+
+      assert.equal(counters.groqCalls, 2, 'one generation per language; an unlisted tag reads the English entry');
+      assert.deepEqual(
+        setKeys.map((k) => k.split(':').slice(0, 5).join(':')),
+        ['ci-sebuf:v5:IL:en:shared', 'ci-sebuf:v5:IL:tr:shared'],
+      );
+      assert.match(userPrompts[0], /Israel announces new security framework/, 'grounded on the server-side digest');
+      assert.match(userPrompts[1], /Israel announces new security framework/);
+      assert.ok(!userPrompts[0].includes('Unrelated commodity report'));
+      assert.equal(en.sources[0]?.url, 'https://example.com/il-1', 'sources are server-derived');
+      assert.equal(enAgain.brief, en.brief);
+      assert.equal(unknown.brief, en.brief);
+      assert.notEqual(tr.brief, en.brief);
+      assert.ok(!systemPrompts[0].includes('Write the brief in'), 'English adds no language rule');
+      assert.match(systemPrompts[1], /Write the brief in Turkish/);
+    } finally {
+      cleanup();
+      globalThis.fetch = originalFetch;
+      restoreEnv();
+    }
+  });
+
   it('uses base cache key and prompt when context is missing or blank', async () => {
     const { module, cleanup } = await importCountryIntelBrief();
     const restoreEnv = withEnv({

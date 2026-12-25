@@ -38,6 +38,10 @@ const EMPTY_CONTEXT: SharedCountryContext = { contextSnapshot: '', sources: [] }
 export interface CountryIntelCacheKeyOpts {
   countryCode: string;
   lang: string;
+  /**
+   * True for a caller-personalized brief (a premium caller that sent context
+   * or a framework). A premium caller that sent neither reads the shared one.
+   */
   isPremium: boolean;
   /** 16-char sha prefix of the caller context, or 'base' when absent. Premium-only input. */
   contextHash: string;
@@ -45,6 +49,51 @@ export interface CountryIntelCacheKeyOpts {
   frameworkHash: string;
   /** OWID energy data-year, or '' when unavailable. */
   energyYear: string;
+}
+
+/**
+ * The languages a brief is written in: lowercased tag -> English name for the
+ * prompt. A closed list, because the tag is caller-controlled and part of the
+ * shared cache key: an open one would let any caller mint a key (and an LLM
+ * generation) per invented tag. English plus the Discover priority languages
+ * (monitor-landing-web lib/discover/languages.ts PRIORITY_LANGUAGES).
+ */
+export const BRIEF_LANGUAGES: Readonly<Record<string, string>> = {
+  en: 'English',
+  tr: 'Turkish',
+  de: 'German',
+  fr: 'French',
+  es: 'Spanish',
+  'pt-br': 'Brazilian Portuguese',
+  ar: 'Arabic',
+  ru: 'Russian',
+  it: 'Italian',
+  'zh-hans': 'Simplified Chinese',
+  ko: 'Korean',
+  hu: 'Hungarian',
+};
+
+/** The brief language for a `lang` query value; anything unlisted reads English. */
+export function resolveBriefLanguage(raw: unknown): string {
+  const tag = typeof raw === 'string' ? raw.trim().replace(/_/g, '-').toLowerCase() : '';
+  return Object.prototype.hasOwnProperty.call(BRIEF_LANGUAGES, tag) ? tag : 'en';
+}
+
+/**
+ * The prompt rule that sets the brief's language ('' for English). Headings
+ * and the NEXT nnH labels stay in English capitals: every client finds the
+ * sections by them (all-caps lines, `NEXT 24H:` leads) and shows its own
+ * translation of the heading, so a translated or non-Latin heading would
+ * collapse the brief into one unstructured block.
+ */
+export function briefLanguageRule(lang: string): string {
+  const name = BRIEF_LANGUAGES[lang];
+  if (!name || lang === 'en') return '';
+  return (
+    `\n- Write the brief in ${name}: every sentence, bullet and watch item is in ${name}, even though the sources are in English.` +
+    '\n- The section headings and the labels NEXT 24H, NEXT 48H and NEXT 72H are machine-read markers: keep them exactly as written above, in English capital letters, each followed by a plain ":" where the format shows one.' +
+    '\n- Keep citation markers like [1] unchanged, and separate watch items with " · ".'
+  );
 }
 
 export function deriveCountryIntelCacheKey(opts: CountryIntelCacheKeyOpts): string {
