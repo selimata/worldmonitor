@@ -471,10 +471,10 @@ const INSIGHTS_FALLBACK_BACKUP_MODEL = 'meta-llama/llama-4-maverick';
 // hands back that same shape, so everything after the transport — the empty and
 // too-short checks, the caller's gates, the resample, telemetry — is shared.
 //
-// Opus 5.5 always thinks and rejects sampling parameters: no temperature is
+// Sonnet 5.6 always thinks and rejects sampling parameters: no temperature is
 // sent (so the resample differs by sampling alone), effort low keeps the
 // thinking short, and max_tokens carries headroom for it on top of the answer.
-const ANTHROPIC_INSIGHTS_MODEL = 'claude-opus-5-5';
+const ANTHROPIC_INSIGHTS_MODEL = 'claude-sonnet-5-6';
 const ANTHROPIC_THINKING_HEADROOM_TOKENS = 4000;
 
 async function anthropicInsightsChat({ apiKey, model, systemPrompt, userPrompt, maxTokens, timeoutMs }) {

@@ -10,9 +10,9 @@ import Anthropic from '@anthropic-ai/sdk';
  */
 
 export const ANTHROPIC_MESSAGES_URL = 'https://api.anthropic.com/v1/messages';
-export const ANTHROPIC_DEFAULT_MODEL = 'claude-opus-5-5';
+export const ANTHROPIC_DEFAULT_MODEL = 'claude-sonnet-5-6';
 
-// Opus 5.5 always thinks, and thinking is billed against max_tokens. Callers
+// Sonnet 5.6 always thinks, and thinking is billed against max_tokens. Callers
 // size maxTokens for the answer alone, so the request carries this on top.
 const THINKING_HEADROOM_TOKENS = 4000;
 
@@ -51,7 +51,7 @@ function buildParams(request: AnthropicChatRequest): Anthropic.MessageCreatePara
     max_tokens: request.maxTokens + THINKING_HEADROOM_TOKENS,
     ...(system ? { system } : {}),
     messages,
-    // No temperature: Opus 5.5 rejects sampling parameters. Low effort keeps
+    // No temperature: Sonnet 5.6 rejects sampling parameters. Low effort keeps
     // the thinking short enough for the chain's per-attempt timeouts.
     output_config: { effort: 'low' },
   };

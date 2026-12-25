@@ -3969,11 +3969,11 @@ function classifyCacheKey(title) {
  * other entries speak the OpenAI chat shape over raw https; this one goes
  * through the SDK already used by the widget agent, so providers that carry
  * `chat` are called directly and the OpenAI-shaped transport is skipped.
- * Thinking is always on for Opus 5.5 — effort low keeps it short, and
+ * Thinking is always on for Sonnet 5.6 — effort low keeps it short, and
  * max_tokens leaves room for it on top of the JSON answer.
  * @returns {Promise<string|null>} assistant text, null on any failure.
  */
-const ANTHROPIC_CLASSIFY_MODEL = (process.env.ANTHROPIC_CLASSIFY_MODEL || 'claude-opus-5-5').trim();
+const ANTHROPIC_CLASSIFY_MODEL = (process.env.ANTHROPIC_CLASSIFY_MODEL || 'claude-sonnet-5-6').trim();
 async function anthropicChat({ system, user, maxTokens, timeout }) {
   const apiKey = (process.env.ANTHROPIC_API_KEY || '').trim();
   if (!apiKey) return null;
