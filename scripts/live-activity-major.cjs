@@ -55,7 +55,6 @@ function fail(message) {
 }
 
 const LANDING = path.resolve(option('--landing') || path.join(__dirname, '..', '..', 'monitor-landing-web'));
-const SITE = 'https://worldmonitorapp.com';
 const SEND = flag('--send');
 
 function readEnv(file) {
@@ -127,7 +126,8 @@ function cardWords() {
       title: words.en.title,
       titles,
       location: option('--location') || words.en.topic || null,
-      link: `${SITE}/discover/article/${slug}`,
+      // The landing repo owns the site's address; no host is named here (the relay build catalogues every host in scripts/).
+      link: typeof words.link === 'string' ? words.link : '',
     };
   }
   const title = option('--title');

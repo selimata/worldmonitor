@@ -10152,20 +10152,6 @@
       ]
     },
     {
-      "host": "worldmonitorapp.com",
-      "provider": "worldmonitorapp.com",
-      "kind": "structured",
-      "observed": true,
-      "license": "Provider terms for this upstream API/dataset; verify before redistribution",
-      "attribution": "Credit worldmonitorapp.com and link to the original upstream API/dataset.",
-      "status": "terms-review",
-      "references": [
-        {
-          "path": "scripts/live-activity-major.cjs"
-        }
-      ]
-    },
-    {
       "host": "wublockchain.com",
       "provider": "wublockchain.com",
       "kind": "feed",
