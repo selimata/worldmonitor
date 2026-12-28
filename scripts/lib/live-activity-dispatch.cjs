@@ -39,6 +39,8 @@ const KEY_LANG = 'live-activity:lang:v1';
 // Pruned alongside the language hash so a dead token leaves nothing behind.
 const KEY_RC = 'live-activity:rc:v1';
 const KEY_LAST_START = 'live-activity:last-start:v1';
+// ZSET of the last day's starts (member `<alertId>:<ms>`, score ms): what the daily cap counts.
+const KEY_STARTS = 'live-activity:starts:v1';
 // Mirrors TITLE_MAX_CHARS in apns-live-activity.cjs: a translated headline is
 // subject to the same payload budget as the English one.
 const TRANSLATED_TITLE_MAX_CHARS = 200;
@@ -65,6 +67,22 @@ const LIVE_ACTIVITY_START_WINDOW_MS = 3 * 60 * 60 * 1000;
 // events by mistake. A held story is not consumed: no dedupe marker is written
 // for it, so it competes again on the next classify pass.
 const LIVE_ACTIVITY_START_COOLDOWN_MS = 30 * 60 * 1000;
+/**
+ * Most starts the relay raises on its own in any 24 hours.
+ *
+ * iOS gives each device a push-to-start budget (about ten a day by Apple DTS's
+ * account, forums thread 799505) and drops every start past it without telling
+ * anyone: APNs still answers 200. The relay was raising 11-38 a day (14 on
+ * 2026-12-27), so by the afternoon an active reader's phone showed none of
+ * them, including the one the desk raised by hand for a major story
+ * (scripts/live-activity-major.cjs, 2026-12-28). Nothing on our side can lift
+ * Apple's budget; what we can do is not spend it. The relay keeps to this many,
+ * the rest of the device's budget stays free for the desk. A story past the cap
+ * is not consumed and still goes out as a banner (see observeCriticalSurfaces).
+ * 0 = no cap (the desk's script).
+ */
+const LIVE_ACTIVITY_DAILY_START_CAP = 6;
+const DAY_MS = 24 * 60 * 60 * 1000;
 /**
  * How long a story stays "already started".
  *
@@ -176,6 +194,7 @@ function createLiveActivityDispatcher({
   staleMs = LIVE_ACTIVITY_STALE_MS,
   startWindowMs = LIVE_ACTIVITY_START_WINDOW_MS,
   startCooldownMs = LIVE_ACTIVITY_START_COOLDOWN_MS,
+  dailyStartCap = LIVE_ACTIVITY_DAILY_START_CAP,
   startedTtlS = LIVE_ACTIVITY_STARTED_TTL_S,
   pushToStartTokenTtlMs = PUSH_TO_START_TOKEN_TTL_MS,
 } = {}) {
@@ -394,6 +413,12 @@ function createLiveActivityDispatcher({
     await redis.command([
       'SET', KEY_LAST_START, String(now()), 'PX', String(Math.max(1, startCooldownMs)),
     ]);
+    // Counted whoever raised it: a start by the desk spends the device's budget too.
+    try {
+      await redis.command(['ZADD', KEY_STARTS, String(now()), `${alertId}:${now()}`]);
+    } catch (e) {
+      log.warn(`[LiveActivity] start count failed: ${e?.message || e}`);
+    }
     const tokens = await withoutOptedOut(await listPushToStartTokens());
     const { base, out: stateByToken } = await statesByToken(record, tokens);
     const stats = await fanOut(
@@ -468,6 +493,24 @@ function createLiveActivityDispatcher({
               + `${Math.ceil((startCooldownMs - since) / 60000)}min left of start cooldown`,
             );
             return { action: 'noop', reason: 'start-cooldown', alertId };
+          }
+        }
+
+        // Like the cooldown, ahead of the dedupe marker: a story past the cap is
+        // not consumed. A failed count lets the start through, as before the cap.
+        if (dailyStartCap > 0) {
+          let count = 0;
+          try {
+            [, count] = await redis.pipeline([
+              ['ZREMRANGEBYSCORE', KEY_STARTS, '-inf', String(t - DAY_MS)],
+              ['ZCARD', KEY_STARTS],
+            ]);
+          } catch (e) {
+            log.warn(`[LiveActivity] start count failed: ${e?.message || e}`);
+          }
+          if (Number(count) >= dailyStartCap) {
+            log.log(`[LiveActivity] holding ${alertId} "${title.slice(0, 60)}" — ${count} starts in 24h, daily cap ${dailyStartCap}`);
+            return { action: 'noop', reason: 'daily-start-cap', alertId };
           }
         }
 
@@ -577,10 +620,12 @@ module.exports = {
   KEY_RC,
   KEY_LAST_START,
   KEY_PUSH_TO_START,
+  KEY_STARTS,
   KEY_STARTED_PREFIX,
   KEY_UPDATE_PREFIX,
   LIVE_ACTIVITY_MAX_ACTIVE_MS,
   LIVE_ACTIVITY_STALE_MS,
+  LIVE_ACTIVITY_DAILY_START_CAP,
   LIVE_ACTIVITY_START_COOLDOWN_MS,
   LIVE_ACTIVITY_START_WINDOW_MS,
   LIVE_ACTIVITY_STARTED_TTL_S,

@@ -4494,6 +4494,10 @@ if (LIVE_ACTIVITY_ENABLED) {
       redis: createUpstashCommandClient({ url: UPSTASH_REDIS_REST_URL, token: UPSTASH_REDIS_REST_TOKEN }),
       sender: liveActivitySender,
       translate: liveActivityTranslate,
+      // Starts per 24h (default in the dispatcher, with the reason). Unset or not a number = the default.
+      ...(/^\d+$/.test(String(process.env.LIVE_ACTIVITY_DAILY_START_CAP || '').trim())
+        ? { dailyStartCap: Number(process.env.LIVE_ACTIVITY_DAILY_START_CAP) }
+        : {}),
       // Same backend and bearer as the broadcast push; inert without the secret.
       optedOut: createOptedOutReader({
         baseUrl: process.env.BROADCAST_PUSH_BASE_URL || 'https://world-monitor-app.vercel.app',

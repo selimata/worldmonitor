@@ -45,6 +45,7 @@ function fakeRedis() {
       case 'HKEYS': { const h = store.get(key); return h instanceof Map ? [...h.keys()] : []; }
       case 'HLEN': { const h = store.get(key); return h instanceof Map ? h.size : 0; }
       case 'ZADD': { const z = store.get(key) instanceof Map ? store.get(key) : new Map(); z.set(rest[1], Number(rest[0])); store.set(key, z); return 1; }
+      case 'ZCARD': { const z = store.get(key); return z instanceof Map ? z.size : 0; }
       case 'ZREM': { const z = store.get(key); return z instanceof Map && z.delete(rest[0]) ? 1 : 0; }
       case 'ZRANGE': { const z = store.get(key); return z instanceof Map ? [...z.entries()].sort((a, b) => a[1] - b[1]).map(([m]) => m) : []; }
       case 'ZREMRANGEBYSCORE': {
@@ -104,9 +105,10 @@ function quietLog() {
   return { lines, log: (m) => lines.push(['log', String(m)]), warn: (m) => lines.push(['warn', String(m)]) };
 }
 
-function harness({ redis = fakeRedis(), sender = fakeSender(), now, optedOut } = {}) {
+function harness({ redis = fakeRedis(), sender = fakeSender(), now, optedOut, ...options } = {}) {
   const clock = { now: T0 };
   const dispatcher = dispatch.createLiveActivityDispatcher({
+    ...options,
     redis,
     sender,
     optedOut,
@@ -266,6 +268,28 @@ describe('observeCriticalAlert — restart-safe dedupe', () => {
     assert.equal(result.action, 'noop');
     assert.equal(result.reason, 'already-started');
     assert.equal(second.sender.sent.length, 0);
+  });
+
+  it('the relay stops at the daily start cap; the desk (cap 0) still starts', async () => {
+    const { redis, sender, dispatcher, clock } = harness({ startCooldownMs: 0, dailyStartCap: 2 });
+    redis.seedPushToStart(PTS);
+    const story = (n) => ({ ...ALERT, title: `Story ${n}`, link: `https://example.com/${n}`, publishedAt: clock.now - 60_000 });
+    assert.equal((await dispatcher.observeCriticalAlert(story(1))).action, 'started');
+    clock.now += 60_000;
+    assert.equal((await dispatcher.observeCriticalAlert(story(2))).action, 'started');
+    clock.now += 60_000;
+    sender.sent.length = 0;
+    const held = await dispatcher.observeCriticalAlert(story(3));
+    assert.equal(held.reason, 'daily-start-cap');
+    assert.equal(sender.sent.length, 0);
+    // Not consumed: no dedupe marker, so it can start once a day-old start drops out of the count.
+    assert.equal(redis.store.get(dispatch.startedKey(deriveAlertId(story(3).link, story(3).title))), undefined);
+
+    const desk = harness({ redis, sender: fakeSender(), now: () => clock.now, startCooldownMs: 0, dailyStartCap: 0 });
+    assert.equal((await desk.dispatcher.observeCriticalAlert({ ...story(4), publishedAt: undefined })).action, 'started');
+
+    clock.now += dispatch.LIVE_ACTIVITY_MAX_ACTIVE_MS * 6 + 1;
+    assert.equal((await dispatcher.observeCriticalAlert(story(3))).action, 'started');
   });
 
   it('a different story raised inside the cooldown is HELD, not started', async () => {
