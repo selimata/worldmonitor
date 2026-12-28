@@ -51,6 +51,12 @@
  *   BROADCAST_PUSH_NEAR_DUP_WINDOW_S default 86400 — a headline that reads as
  *                              a story already broadcast in this window only
  *                              reaches cohorts that story did not reach
+ *   BROADCAST_PUSH_STORY_JUDGE "0" turns the story judge off (see retoldBy):
+ *                              a headline about a story already announced is
+ *                              then matched on shared words alone, as it was
+ *                              before 2026-12-28
+ *   BROADCAST_PUSH_STORY_JUDGE_TIMEOUT_MS default 25000 — past it the shared
+ *                              words decide
  *   BROADCAST_PUSH_DAILY_CAP   default 8
  *   BROADCAST_PUSH_MIN_SOURCES_HIGH  default 2 — an uncorroborated high
  *                              narrows to the `low` cohort instead of sending
@@ -263,6 +269,19 @@ const DAILY_SLOT_TTL_S = 26 * 60 * 60;
  */
 const DEFAULT_NEAR_DUP_WINDOW_S = 24 * 60 * 60;
 const RECENT_MAX_ENTRIES = 200;
+/** The judge reads at most this many earlier tellings, the newest. */
+const JUDGE_MAX_EARLIER = 12;
+const DEFAULT_JUDGE_TIMEOUT_MS = 25_000;
+/** The judge's last verdicts, kept for a look after the fact (`<prefix>:judge-log`). */
+const JUDGE_LOG_MAX = 150;
+/**
+ * After a judge that gave no verdict, the shared words decide for this long
+ * without asking. The pool is offered one headline at a time, so a provider
+ * that is down would otherwise cost every related headline its full timeout,
+ * sweep after sweep.
+ */
+const JUDGE_BACKOFF_MS = 5 * 60 * 1000;
+const JUDGE_LOG_TTL_S = 3 * 24 * 60 * 60;
 
 /** An hour bucket plus slack, so a slot key always outlives its own bucket. */
 const CAP_SLOT_TTL_S = 3900;
@@ -385,6 +404,39 @@ function sameStory(a, b) {
   return !(aNamesUnseen && bNamesUnseen);
 }
 
+// Outlet names ride on a headline ("… - Reuters") and say nothing about its story.
+const OUTLET_WORDS = new Set('reuter ap afp bbc cnn nbc cbs abc npr tass bloomberg guardian ctv jazeera politico'.split(' '));
+
+/**
+ * Could the two be about one story? Loose on purpose: it only decides whether
+ * the judge is asked, never whether a push goes out. Two shared content words,
+ * or one that either side uses as a name ("Cuba" meets "Cuban").
+ *
+ * sameStory above cannot do this job. On 2026-12-28 nine tellings of the US
+ * strikes on Cuba went out as nine WORLD ALERTs in five hours: "US Has Attacked
+ * Cuba" keeps two content words ("us" is a stopword), and three are needed.
+ */
+function relatedStory(a, b) {
+  if (!a?.t?.length || !b?.t?.length) return false;
+  const names = new Set([...(a.n ?? []), ...(b.n ?? [])]);
+  const meet = (w, v) => w === v || (Math.min(w.length, v.length) >= 4 && (w.startsWith(v) || v.startsWith(w)));
+  let shared = 0;
+  let named = false;
+  for (const w of a.t) {
+    if (OUTLET_WORDS.has(w)) continue;
+    const v = b.t.find((x) => meet(w, x));
+    if (v === undefined) continue;
+    shared++;
+    if (names.has(w) || names.has(v)) named = true;
+  }
+  return shared >= 2 || named;
+}
+
+/** What a recent telling is known by: entries written before 2026-12-28 carry no `i`. */
+function entryId(entry) {
+  return entry?.i ?? `${entry?.at}:${entry?.h ?? ''}`;
+}
+
 /**
  * @param {object} deps
  * @param {Record<string,string|undefined>} deps.env
@@ -393,11 +445,13 @@ function sameStory(a, b) {
  *          getJson:(key:string)=>Promise<{ok:boolean, value?:unknown}>,
  *          setJson:(key:string,value:unknown,ttl:number)=>Promise<boolean>}} deps.redis
  * @param {(title:string,langs:string[])=>Promise<Record<string,string>>} [deps.translate]
+ * @param {(q:{headline:string, earlier:{headline:string, minutesAgo:number}[]})=>Promise<{same:number[], why?:string}|null>} [deps.judge]
+ *   which of the `earlier` tellings (1-based) the headline repeats; see retoldBy
  * @param {typeof fetch} [deps.fetchImpl]
  * @param {{log:Function,warn:Function}} [deps.log]
  * @param {()=>number} [deps.now]
  */
-function createBroadcastPushDispatcher({ env, redis, translate, fetchImpl, log = console, now = Date.now }) {
+function createBroadcastPushDispatcher({ env, redis, translate, judge, fetchImpl, log = console, now = Date.now }) {
   const doFetch = fetchImpl ?? globalThis.fetch;
   const secret = env.PUSH_ADMIN_SECRET ?? '';
   const baseUrl = (env.BROADCAST_PUSH_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '');
@@ -424,6 +478,8 @@ function createBroadcastPushDispatcher({ env, redis, translate, fetchImpl, log =
   const minSourcesHigh = envInt(env, 'BROADCAST_PUSH_MIN_SOURCES_HIGH', DEFAULT_MIN_SOURCES_HIGH, 1);
   const dailyCap = envInt(env, 'BROADCAST_PUSH_DAILY_CAP', DEFAULT_DAILY_CAP, 1);
   const nearDupWindowS = envInt(env, 'BROADCAST_PUSH_NEAR_DUP_WINDOW_S', DEFAULT_NEAR_DUP_WINDOW_S, 60);
+  const judgeOn = typeof judge === 'function' && env.BROADCAST_PUSH_STORY_JUDGE !== '0';
+  const judgeTimeoutMs = envInt(env, 'BROADCAST_PUSH_STORY_JUDGE_TIMEOUT_MS', DEFAULT_JUDGE_TIMEOUT_MS, 1000);
   const sandbox = String(env.APNS_ENVIRONMENT ?? '').toLowerCase() === 'sandbox';
   const i18n = envFlag(env, 'BROADCAST_PUSH_I18N');
   const langs = String(env.BROADCAST_PUSH_LANGS ?? '')
@@ -436,7 +492,7 @@ function createBroadcastPushDispatcher({ env, redis, translate, fetchImpl, log =
   const config = Object.freeze({
     enabled, armed, dryRun, sandbox, i18n, langs,
     baseUrl, minLevelRank, dedupTtlS, minGapS, hourlyCap, dailyCap, minSourcesHigh, audienceLimit, maxPages,
-    nearDupWindowS, hasSecret: !!secret,
+    nearDupWindowS, storyJudge: judgeOn, hasSecret: !!secret,
   });
 
   /**
@@ -502,12 +558,158 @@ function createBroadcastPushDispatcher({ env, redis, translate, fetchImpl, log =
   }
 
   /** Re-reads before appending so nothing written since the check is lost. */
-  async function rememberSent(fingerprint, audience, headline, fallback) {
+  async function rememberSent(fingerprint, audience, headline, fallback, extra = {}) {
     const base = (await loadRecent()) ?? fallback;
-    const next = [...base, { f: fingerprint, a: [...audience], at: now(), h: headline.slice(0, 80) }]
-      .slice(-RECENT_MAX_ENTRIES);
+    const entry = { f: fingerprint, a: [...audience], at: now(), h: headline.slice(0, 140), i: dedupHash(headline).slice(0, 12), ...extra };
+    const next = [...base, entry].slice(-RECENT_MAX_ENTRIES);
     const ok = await redis.setJson(recentKey, next, nearDupWindowS + 3600);
     if (!ok) log.warn?.(`[BroadcastPush] could not record sent story — a rewrite of it may repeat: ${headline.slice(0, 60)}`);
+  }
+
+  const judgeLogKey = `${KEY_PREFIX}:judge-log`;
+  let judgeBackoffUntil = 0;
+
+  /** Best effort: the log is for a look after the fact, never for a decision. */
+  async function logVerdict(headline, same, why) {
+    try {
+      const res = await redis.getJson(judgeLogKey);
+      const base = res?.ok && Array.isArray(res.value) ? res.value : [];
+      const row = { at: now(), h: headline.slice(0, 140), same: same.map((e) => e.h ?? ''), why };
+      await redis.setJson(judgeLogKey, [...base, row].slice(-JUDGE_LOG_MAX), JUDGE_LOG_TTL_S);
+    } catch { /* see above */ }
+  }
+
+  /**
+   * Which recent tellings does this headline repeat?
+   *
+   * A story goes on after its first alert, and what follows is of two kinds.
+   * Another outlet's wording of the same development ("US attacks Cuba" after
+   * "Trump says US has launched strikes on Cuba") must not go out again. A new
+   * development in it (the airspace closes, the other side strikes back, a
+   * leader's statement that is news of its own) must: the user's rule,
+   * 2026-12-28. Words cannot tell the two apart, in either direction: rewrites
+   * share too few (see relatedStory), and a new development shares most of them
+   * with the alert before it. So a headline that could be about a story
+   * already told goes to the judge (the relay's classify model), with those
+   * tellings and their age.
+   *
+   * No judge, no answer in time or an answer that does not parse: the shared
+   * words decide, exactly as before the judge existed. A judge that is down
+   * therefore costs what 2026-12-28 cost, never a silent stop of every
+   * follow-up.
+   *
+   * A verdict is kept for as long as the tellings it was given stay the same,
+   * so the sweeps that meet a held headline again (every 15 minutes) do not
+   * ask again.
+   *
+   * @returns {Promise<{same:object[], by:'none'|'words'|'judge', why?:string}>}
+   */
+  async function retoldBy(title, recent) {
+    const fingerprint = headlineFingerprint(title);
+    const byWords = () => ({ same: recent.filter((entry) => sameStory(fingerprint, entry.f)), by: 'words' });
+    if (!judgeOn || now() < judgeBackoffUntil) return byWords();
+    const related = recent.filter((entry) => relatedStory(fingerprint, entry.f)).slice(-JUDGE_MAX_EARLIER);
+    if (related.length === 0) return { same: [], by: 'none' };
+
+    const ids = related.map(entryId);
+    const verdictKey = `${KEY_PREFIX}:judged:${dedupHash(title)}`;
+    try {
+      const kept = await redis.getJson(verdictKey);
+      const v = kept?.ok ? kept.value : null;
+      if (v && Array.isArray(v.ids) && Array.isArray(v.same) && v.ids.length === ids.length && v.ids.every((id, i) => id === ids[i])) {
+        return { same: related.filter((entry) => v.same.includes(entryId(entry))), by: 'judge', why: v.why ?? '' };
+      }
+    } catch { /* ask again */ }
+
+    const headline = normalizeHeadline(title);
+    let verdict = null;
+    let timer;
+    try {
+      verdict = await Promise.race([
+        judge({
+          headline,
+          earlier: related.map((entry) => ({
+            headline: entry.h ?? '',
+            minutesAgo: Math.max(0, Math.round((now() - Number(entry.at)) / 60_000)),
+          })),
+        }),
+        new Promise((done) => { timer = setTimeout(() => done(null), judgeTimeoutMs); }),
+      ]);
+    } catch (e) {
+      log.warn?.(`[BroadcastPush] story judge failed: ${e?.message || e}`);
+    } finally {
+      clearTimeout(timer);
+    }
+    const picks = verdict && Array.isArray(verdict.same) ? verdict.same : null;
+    if (!picks || picks.some((n) => !Number.isInteger(n) || n < 1 || n > related.length)) {
+      judgeBackoffUntil = now() + JUDGE_BACKOFF_MS;
+      log.warn?.(`[BroadcastPush] no verdict from the story judge, shared words decide for ${JUDGE_BACKOFF_MS / 60_000} min: ${headline.slice(0, 60)}`);
+      return byWords();
+    }
+    const same = [...new Set(picks)].map((n) => related[n - 1]);
+    const why = String(verdict.why ?? '').replace(/\s+/g, ' ').slice(0, 120);
+    await redis.setJson(verdictKey, { ids, same: same.map(entryId), why }, dedupTtlS);
+    await logVerdict(headline, same, why);
+    log.log?.(
+      `[BroadcastPush] story judge: ${same.length ? `retells "${String(same[0].h ?? '').slice(0, 50)}"` : `news next to ${related.length} earlier`}` +
+      `${why ? ` (${why})` : ''} — ${headline.slice(0, 60)}`,
+    );
+    return { same, by: 'judge', why };
+  }
+
+  /**
+   * Should a critical headline NOT raise a Live Activity card of its own?
+   *
+   * The card machinery knows a story by its link, so each outlet's telling of
+   * one event raised a new card once the 30-minute start cooldown had passed:
+   * six of them for the Cuba strikes on 2026-12-28, each with its own alert.
+   * No card when the headline retells a story that already has one, or one
+   * whose banner reached every cohort. The headline of a card that was raised
+   * is let through: the machinery updates that card or does nothing.
+   *
+   * Fails open (a card may start, as before): this guards against a repeat on
+   * the lock screen, and the banner path still fails closed after it.
+   *
+   * @param {{title:string}} alert
+   * @returns {Promise<{skip:boolean, reason?:string}>}
+   */
+  async function cardRetold(alert) {
+    try {
+      if (!enabled) return { skip: false };
+      const recent = await loadRecent();
+      if (!recent) return { skip: false };
+      const hash = dedupHash(alert?.title);
+      if (recent.some((entry) => entry.c && entry.d === hash)) return { skip: false };
+      const retold = await retoldBy(alert?.title, recent);
+      if (retold.same.length === 0) return { skip: false };
+      const reached = new Set();
+      for (const entry of retold.same) for (const cohort of entry.a ?? []) reached.add(cohort);
+      const carded = retold.same.some((entry) => entry.c);
+      if (!carded && !audienceForLevel('critical').every((cohort) => reached.has(cohort))) return { skip: false };
+      return { skip: true, reason: `retells "${String(retold.same[0].h ?? '').slice(0, 60)}"` };
+    } catch (e) {
+      log.warn?.(`[BroadcastPush] card check failed: ${e?.message || e}`);
+      return { skip: false };
+    }
+  }
+
+  /**
+   * A Live Activity card was raised for this headline: later tellings of its
+   * story raise no further card (cardRetold). It counts for no cohort: the
+   * card reaches only devices with Live Activities on that iOS still lets a
+   * start through, so the banner of the story's next telling goes to everyone.
+   *
+   * @param {{title:string}} alert
+   */
+  async function noteCardStart(alert) {
+    try {
+      if (!enabled || dryRun) return;
+      const headline = normalizeHeadline(alert?.title);
+      if (!headline) return;
+      await rememberSent(headlineFingerprint(alert?.title), [], headline, [], { c: 1, d: dedupHash(alert?.title) });
+    } catch (e) {
+      log.warn?.(`[BroadcastPush] could not note the card: ${e?.message || e}`);
+    }
   }
 
   /** Best-effort unwind; a failure here only costs one suppressed broadcast. */
@@ -747,13 +949,17 @@ function createBroadcastPushDispatcher({ env, redis, translate, fetchImpl, log =
       const fingerprint = headlineFingerprint(alert?.title);
       const recent = await loadRecent();
       if (!recent) return deferAndRelease('recent-broadcast store unavailable');
+      const retold = await retoldBy(alert?.title, recent);
       const reached = new Set();
-      for (const entry of recent) {
-        if (sameStory(fingerprint, entry.f)) for (const cohort of entry.a ?? []) reached.add(cohort);
-      }
+      for (const entry of retold.same) for (const cohort of entry.a ?? []) reached.add(cohort);
       if (reached.size) {
         const unreached = audience.filter((cohort) => !reached.has(cohort));
-        if (unreached.length === 0) return deferAndRelease('near-duplicate of a recent broadcast');
+        if (unreached.length === 0) {
+          const told = retold.same.find((entry) => (entry.a ?? []).length) ?? retold.same[0];
+          return deferAndRelease(
+            `near-duplicate of a recent broadcast ("${String(told.h ?? '').slice(0, 60)}"${retold.why ? `: ${retold.why}` : ''})`,
+          );
+        }
         audience = unreached;
       }
 
@@ -888,7 +1094,7 @@ function createBroadcastPushDispatcher({ env, redis, translate, fetchImpl, log =
     }
   }
 
-  return { observe, recordLiveActivity, config };
+  return { observe, recordLiveActivity, cardRetold, noteCardStart, config };
 }
 
 module.exports = {
@@ -899,6 +1105,7 @@ module.exports = {
   hourBucket,
   headlineFingerprint,
   sameStory,
+  relatedStory,
   AUDIENCE_BY_LEVEL,
   LEVEL_RANK,
   TITLE_BY_LEVEL,

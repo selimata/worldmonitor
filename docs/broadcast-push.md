@@ -98,6 +98,34 @@ Redis **suppresses** the push.
    `high`/`medium`. A partial claim is released before returning, so a story
    blocked on its last cohort consumes nothing anywhere.
 
+8. **One alert per development, not per headline** (2026-12-28). A headline
+   that could be about a story already announced in the last 24 hours (two
+   shared content words, or one shared name: `relatedStory`) goes to the
+   **story judge**: the relay's classify model is given the alerts already
+   sent, with their age, and says which of them the new headline repeats.
+   - A retelling (another outlet's wording, a confirmation, a recap, a
+     reaction roundup, a market reaction) reaches only cohorts the story has
+     not reached, usually nobody.
+   - A new development (a further attack, a retaliation, a closure, a
+     leader's statement that is news of its own, first casualty figures) goes
+     out like any story. The classifier still decides whether it is `critical`
+     or `high`.
+   - The same check stands in front of the Live Activity card
+     (`cardRetold`): a retelling of a story that has a card, or whose banner
+     reached every cohort, starts no card of its own. A card counts for no
+     cohort, since only devices that show cards saw it, so the story's next
+     telling still goes out once as a banner to everyone.
+   - No verdict (no provider, a timeout, an answer that does not parse): the
+     shared words decide (`sameStory`), as before the judge existed, and the
+     judge is not asked for five minutes.
+   - Why: on 2026-12-28 the US strikes on Cuba went out as nine WORLD ALERTs
+     and six cards in five hours. `sameStory` needs three shared content words
+     and "US Has Attacked Cuba" has two; and no word count can let "U.S. closes
+     Cuba airspace" through while holding "US attacks Cuba" back.
+   - Verdicts are logged (`[BroadcastPush] story judge: …`) and the last 150
+     are kept in Redis for three days:
+     `node scripts/wm-redis-get.mjs GET wm:broadcast-push:v1:judge-log`.
+
 Every rate-limited exit RELEASES what it claimed, including the dedup key: a
 limiter must defer a story, not consume it. The sweep re-observes the same
 headline every 15min, so a deferred story is reconsidered; staleness stays
@@ -143,6 +171,8 @@ To stop immediately, unset `BROADCAST_PUSH_ENABLED` and redeploy — or set
 | `BROADCAST_PUSH_AUDIENCE_LIMIT` | Railway | `5000` | devices **per page**, not an audience cap |
 | `BROADCAST_PUSH_MAX_PAGES` | Railway | `20` | runaway guard on the paging loop |
 | `BROADCAST_PUSH_DEDUP_TTL_S` | Railway | `21600` | |
+| `BROADCAST_PUSH_STORY_JUDGE` | Railway | on | `0` turns the story judge off: shared words alone decide what repeats a story |
+| `BROADCAST_PUSH_STORY_JUDGE_TIMEOUT_MS` | Railway | `25000` | past it the shared words decide |
 | `BROADCAST_PUSH_I18N` | Railway | off | reuses the Live Activity translator and its Redis cache |
 | `BROADCAST_PUSH_LANGS` | Railway | — | comma list, only read when i18n is on |
 | `APNS_ENVIRONMENT` | Railway | production | `sandbox` for TestFlight-built tokens |

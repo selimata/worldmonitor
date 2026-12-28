@@ -129,6 +129,7 @@ function makeDispatcher(envOverrides = {}, deps = {}) {
     log: silent,
     now: deps.now ?? (() => 1_800_000_000_000),
     translate: deps.translate,
+    judge: deps.judge,
   });
   return { dispatcher, redis, fetchImpl };
 }
@@ -685,7 +686,8 @@ describe('ais-relay.cjs wiring', () => {
   });
 
   it('waits (bounded) for Live Activity verdicts so criticals are ranked too', () => {
-    assert.match(aisRelaySrc, /broadcastPendingVerdicts\.push\(la\.then/);
+    assert.match(aisRelaySrc, /broadcastPendingVerdicts\.push\(broadcastPushDispatcher\.cardRetold\(/);
+    assert.match(aisRelaySrc, /const verdict = cardOrBanner\(title, meta, level, variant\);\s+if \(verdict\) broadcastPendingVerdicts\.push\(verdict\)/);
     const flush = aisRelaySrc.slice(aisRelaySrc.indexOf('async function flushBroadcastCandidates'));
     assert.match(flush.slice(0, 1400), /Promise\.race\(\[/);
   });
@@ -806,13 +808,17 @@ describe('variant scoping', () => {
 
 describe('one loud surface per critical', () => {
   it('cedes the banner when the activity owns the story, fires it when held', () => {
-    const fn = aisRelaySrc.slice(aisRelaySrc.indexOf('function observeCriticalSurfaces'));
-    assert.match(fn.slice(0, 2200), /action === 'started'/);
-    assert.match(fn.slice(0, 2200), /action === 'updated'/);
+    // The card machinery's half moved to cardOrBanner when the retelling check went in front of it (2026-12-28).
+    const fn = aisRelaySrc.slice(aisRelaySrc.indexOf('function cardOrBanner'));
+    assert.match(fn.slice(0, 2600), /action === 'started'/);
+    assert.match(fn.slice(0, 2600), /action === 'updated'/);
     assert.match(aisRelaySrc, /LA_CEDE_NOOP_REASONS = new Set\(\['already-started', 'no-new-reports'\]\)/);
-    assert.match(fn.slice(0, 2200), /ceded to live activity/);
-    assert.match(fn.slice(0, 2200), /\.catch\(\(\) => broadcastPushObserve/, 'an LA failure must not swallow the banner');
-    assert.match(fn.slice(0, 2200), /no card for critical/, 'a decline must say why, or it reads as a dead card pipeline');
+    assert.match(fn.slice(0, 2600), /ceded to live activity/);
+    assert.match(fn.slice(0, 2600), /\.catch\(\(\) => broadcastPushObserve/, 'an LA failure must not swallow the banner');
+    assert.match(fn.slice(0, 2600), /no card for critical/, 'a decline must say why, or it reads as a dead card pipeline');
+    const gate = aisRelaySrc.slice(aisRelaySrc.indexOf('function observeCriticalSurfaces'), aisRelaySrc.indexOf('function cardOrBanner'));
+    assert.match(gate, /\}, \(\) => cardOrBanner\(title, meta, level, variant\)\)\);/, 'a failed check must not swallow the card or the banner');
+    assert.match(gate, /if \(check\?\.skip\) \{[\s\S]{0,260}broadcastPushObserve\(title, meta, level, variant\);/, 'a retelling still goes to the banner path');
   });
 
   it('high stories keep their banner without touching the activity path', () => {
@@ -1175,6 +1181,223 @@ describe('near-duplicates never repeat', () => {
     await dispatcher.observe(ROUTINE);
     assert.equal(redis.store.has('wm:broadcast-push:v1:recent'), false);
   });
+});
+
+// ── The story judge ───────────────────────────────────────────────────────────
+
+describe('a story already announced: retelling or new development (2026-12-28)', () => {
+  const env = { BROADCAST_PUSH_MIN_GAP_S: '0', BROADCAST_PUSH_HOURLY_CAP: '10', BROADCAST_PUSH_DAILY_CAP: '20' };
+  const FIRST = 'Trump says US has launched strikes on Cuba’s drone and missile program';
+  /** A judge that answers from a table and records what it was asked. */
+  function fakeJudge(answers) {
+    const calls = [];
+    const fn = async (q) => {
+      calls.push(q);
+      if (!(q.headline in answers)) return { same: [] };
+      const a = answers[q.headline];
+      return typeof a === 'function' ? a(q) : a;
+    };
+    fn.calls = calls;
+    return fn;
+  }
+
+  it('holds back another outlet\'s wording that shares too few words for sameStory', async () => {
+    const judge = fakeJudge({ 'US Has Attacked Cuba': { same: [1], why: 'same strikes' } });
+    const { dispatcher, fetchImpl } = makeDispatcher(env, { judge });
+    await dispatcher.observe({ ...CRITICAL, title: FIRST });
+    const again = await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    assert.equal(again.action, 'suppressed');
+    assert.match(again.reason, /near-duplicate.*Trump says US has launched.*same strikes/);
+    assert.equal(fetchImpl.calls.length, 1);
+    assert.deepEqual(judge.calls[0].earlier, [{ headline: FIRST, minutesAgo: 0 }]);
+  });
+
+  it('sends a new development of the same story, however many words it shares', async () => {
+    // sameStory alone calls this pair one story: the judge is what lets it through.
+    const judge = fakeJudge({});
+    const { dispatcher, fetchImpl } = makeDispatcher(env, { judge });
+    await dispatcher.observe({ ...CRITICAL, title: '2 ships attacked in Strait of Hormuz as tensions rise' });
+    const next = await dispatcher.observe({ ...CRITICAL, title: 'Two more ships attacked in the Strait of Hormuz, tensions rise' });
+    assert.equal(next.action, 'sent');
+    assert.equal(fetchImpl.calls.length, 2);
+  });
+
+  it('gives the judge every related telling with its age, and none that is unrelated', async () => {
+    let clock = 1_800_000_000_000;
+    const judge = fakeJudge({});
+    const { dispatcher } = makeDispatcher(env, { judge, now: () => clock });
+    await dispatcher.observe({ ...CRITICAL, title: FIRST });
+    clock += 40 * 60_000;
+    await dispatcher.observe({ ...CRITICAL, title: 'Death toll in Congo’s Ebola outbreak surpasses 7,000 people' });
+    assert.equal(judge.calls.length, 0, 'nothing related: nobody is asked');
+    clock += 50 * 60_000;
+    await dispatcher.observe({ ...CRITICAL, title: 'U.S. closes Cuba airspace to commercial flights after attack' });
+    assert.equal(judge.calls.length, 1);
+    assert.deepEqual(judge.calls[0].earlier, [{ headline: FIRST, minutesAgo: 90 }]);
+  });
+
+  it('a retelling still reaches the cohorts the story has not reached', async () => {
+    const judge = fakeJudge({ 'US Has Attacked Cuba': { same: [1] } });
+    const { dispatcher } = makeDispatcher(env, { judge });
+    const first = await dispatcher.observe({ ...ROUTINE, sources: 3, title: FIRST });
+    assert.deepEqual(first.audience, ['medium', 'low']);
+    const critical = await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    assert.equal(critical.action, 'sent');
+    assert.deepEqual(critical.audience, ['high']);
+  });
+
+  for (const [name, answer] of [
+    ['no answer', null],
+    ['an answer that is not a list', { same: 'yes' }],
+    ['a number that names no telling', { same: [3] }],
+    ['a judge that throws', () => { throw new Error('boom'); }],
+  ]) {
+    it(`falls back to shared words on ${name}`, async () => {
+      const judge = fakeJudge({
+        'Two ships attacked in the Strait of Hormuz, tensions rise': answer,
+        'Iran seizes a third tanker in Strait of Hormuz': answer,
+      });
+      const { dispatcher, fetchImpl } = makeDispatcher(env, { judge });
+      await dispatcher.observe({ ...CRITICAL, title: '2 ships attacked in Strait of Hormuz as tensions rise' });
+      const rewrite = await dispatcher.observe({ ...CRITICAL, title: 'Two ships attacked in the Strait of Hormuz, tensions rise' });
+      assert.equal(rewrite.action, 'suppressed', 'sameStory still catches the rewrite');
+      const other = await dispatcher.observe({ ...CRITICAL, title: 'Iran seizes a third tanker in Strait of Hormuz' });
+      assert.equal(other.action, 'sent', 'and a failing judge never holds back what words keep apart');
+      assert.equal(fetchImpl.calls.length, 2);
+    });
+  }
+
+  it('stops asking for five minutes after a judge that gave no verdict', async () => {
+    let clock = 1_800_000_000_000;
+    const judge = fakeJudge({ 'US Has Attacked Cuba': null });
+    const { dispatcher } = makeDispatcher(env, { judge, now: () => clock });
+    await dispatcher.observe({ ...CRITICAL, title: FIRST });
+    await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    await dispatcher.observe({ ...CRITICAL, title: 'BREAKING: US attacks Cuba' });
+    assert.equal(judge.calls.length, 1, 'the second related headline is not held up by a judge that is down');
+    clock += 5 * 60_000 + 1;
+    await dispatcher.observe({ ...CRITICAL, title: 'U.S. Executes Unprecedented Strikes On Cuba (Updated)' });
+    assert.equal(judge.calls.length, 2);
+  });
+
+  it('does not ask again while the tellings it judged stay the same', async () => {
+    const judge = fakeJudge({ 'US Has Attacked Cuba': { same: [1] } });
+    const { dispatcher } = makeDispatcher(env, { judge });
+    await dispatcher.observe({ ...CRITICAL, title: FIRST });
+    await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    const later = await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    assert.equal(later.action, 'suppressed');
+    assert.equal(judge.calls.length, 1);
+    // A further alert in the story: the held headline is judged against it too.
+    await dispatcher.observe({ ...CRITICAL, title: 'U.S. closes Cuba airspace to commercial flights after attack' });
+    await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    assert.equal(judge.calls.at(-1).earlier.length, 2);
+  });
+
+  it('BROADCAST_PUSH_STORY_JUDGE=0 never asks', async () => {
+    const judge = fakeJudge({});
+    const { dispatcher } = makeDispatcher({ ...env, BROADCAST_PUSH_STORY_JUDGE: '0' }, { judge });
+    await dispatcher.observe({ ...CRITICAL, title: FIRST });
+    const again = await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    assert.equal(again.action, 'sent', 'words alone: the 2026-12-28 behaviour');
+    assert.equal(judge.calls.length, 0);
+    assert.equal(dispatcher.config.storyJudge, false);
+  });
+
+  it('keeps the judge\'s verdicts for a look after the fact', async () => {
+    const judge = fakeJudge({ 'US Has Attacked Cuba': { same: [1], why: 'same strikes' } });
+    const { dispatcher, redis } = makeDispatcher(env, { judge });
+    await dispatcher.observe({ ...CRITICAL, title: FIRST });
+    await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+    const rows = redis.store.get('wm:broadcast-push:v1:judge-log').value;
+    assert.equal(rows.length, 1);
+    assert.deepEqual({ h: rows[0].h, same: rows[0].same, why: rows[0].why }, { h: 'US Has Attacked Cuba', same: [FIRST], why: 'same strikes' });
+  });
+
+  describe('Live Activity cards', () => {
+    const retells = { same: [1] };
+
+    it('no second card for a retelling of a story that has one, but its banner goes to everyone once', async () => {
+      const judge = fakeJudge({ 'US Has Attacked Cuba': retells, 'BREAKING: US attacks Cuba': (q) => ({ same: q.earlier.map((_, i) => i + 1) }) });
+      const { dispatcher, fetchImpl } = makeDispatcher(env, { judge });
+      assert.deepEqual(await dispatcher.cardRetold({ title: FIRST }), { skip: false });
+      await dispatcher.noteCardStart({ title: FIRST });
+
+      const check = await dispatcher.cardRetold({ title: 'US Has Attacked Cuba' });
+      assert.equal(check.skip, true);
+      assert.match(check.reason, /retells "Trump says US has launched/);
+      // The card reached only devices that show cards: the banner still owes everyone the story.
+      const banner = await dispatcher.observe({ ...CRITICAL, title: 'US Has Attacked Cuba' });
+      assert.equal(banner.action, 'sent');
+      assert.deepEqual(banner.audience, ['high', 'medium', 'low']);
+      // From here on a telling is a repeat on both surfaces.
+      assert.equal((await dispatcher.cardRetold({ title: 'BREAKING: US attacks Cuba' })).skip, true);
+      assert.equal((await dispatcher.observe({ ...CRITICAL, title: 'BREAKING: US attacks Cuba' })).action, 'suppressed');
+      assert.equal(fetchImpl.calls.length, 1);
+    });
+
+    it('lets the card\'s own headline through, so the machinery can update it', async () => {
+      const judge = fakeJudge({ [FIRST]: retells });
+      const { dispatcher } = makeDispatcher(env, { judge });
+      await dispatcher.noteCardStart({ title: FIRST });
+      assert.deepEqual(await dispatcher.cardRetold({ title: FIRST }), { skip: false });
+      assert.equal(judge.calls.length, 0);
+    });
+
+    it('no card for a retelling of a banner that reached every cohort', async () => {
+      const judge = fakeJudge({ 'US Has Attacked Cuba': retells });
+      const { dispatcher } = makeDispatcher(env, { judge });
+      await dispatcher.observe({ ...CRITICAL, title: FIRST });
+      assert.equal((await dispatcher.cardRetold({ title: 'US Has Attacked Cuba' })).skip, true);
+    });
+
+    it('a story that only reached part of the audience may still get its card', async () => {
+      const judge = fakeJudge({ 'US Has Attacked Cuba': retells });
+      const { dispatcher } = makeDispatcher(env, { judge });
+      await dispatcher.observe({ ...ROUTINE, sources: 3, title: FIRST });
+      assert.deepEqual(await dispatcher.cardRetold({ title: 'US Has Attacked Cuba' }), { skip: false });
+    });
+
+    it('a new development gets its card', async () => {
+      const judge = fakeJudge({});
+      const { dispatcher } = makeDispatcher(env, { judge });
+      await dispatcher.noteCardStart({ title: FIRST });
+      assert.deepEqual(await dispatcher.cardRetold({ title: 'U.S. closes Cuba airspace to commercial flights after attack' }), { skip: false });
+    });
+
+    it('fails open when the store cannot be read: the card machinery decides, as before', async () => {
+      const redis = fakeRedis();
+      redis.getJson = async () => ({ ok: false });
+      const { dispatcher } = makeDispatcher(env, { redis, judge: fakeJudge({}) });
+      assert.deepEqual(await dispatcher.cardRetold({ title: FIRST }), { skip: false });
+    });
+  });
+
+  it('is wired to the relay\'s classify chain and to the card path', () => {
+    assert.match(aisRelaySrc, /judge: broadcastStoryJudge,/);
+    assert.match(aisRelaySrc, /for \(const provider of CLASSIFY_LLM_PROVIDERS\) \{[\s\S]{0,1400}BROADCAST_JUDGE_SYSTEM_PROMPT/);
+    assert.match(aisRelaySrc, /await broadcastPushDispatcher\.noteCardStart\(\{ title \}\);/);
+  });
+});
+
+describe('relatedStory — who the judge is asked about', () => {
+  const { headlineFingerprint: fp, relatedStory } = require('../scripts/lib/broadcast-push.cjs');
+  const FIRST = 'Trump says US has launched strikes on Cuba’s drone and missile program';
+  // The WORLD ALERTs that followed it on 2026-12-28; sameStory let every one through.
+  for (const title of [
+    'BREAKING: US attacks Cuba',
+    'U.S. Executes Unprecedented Strikes On Cuba (Updated)',
+    'World reacts to US military strikes on Cuba announced by Trump - Reuters',
+    'Stocks falter on chip worries; US attack on Cuba lifts dollar - Reuters',
+    'US Has Attacked Cuba',
+    'Cuban state media confirms US strikes on Havana port - Reuters',
+    'US launches airstrikes on Cuba, a major escalation after threatening the island for months',
+    'U.S. closes Cuba airspace to commercial flights after attack',
+  ]) it(`related: ${title.slice(0, 50)}`, () => assert.ok(relatedStory(fp(title), fp(FIRST)) && relatedStory(fp(FIRST), fp(title))));
+  for (const [a, b] of [
+    [FIRST, 'Death toll in Congo’s Ebola outbreak surpasses 7,000 people'],
+    ['Finland Confirms Downed Object Was Russian Cruise Missile - Reuters', 'Bangladesh bars former Prime Minister Sheikh Hasina’s return - Reuters'],
+  ]) it(`unrelated: ${a.slice(0, 40)} / ${b.slice(0, 30)}`, () => assert.ok(!relatedStory(fp(a), fp(b)) && !relatedStory(fp(b), fp(a))));
 });
 
 describe('sameStory — calibrated on the 2026-09-19 production log', () => {
