@@ -32,6 +32,11 @@
  *
  *   --to <revenueCatId|token>   only this reader's device(s): a test, no Redis state is written
  *   --again                     send although this headline already started a card in the last 36 h
+ *   --defer-untranslated --state <file>
+ *                               languages whose translation is on its way are left out and written to
+ *                               <file>; everyone else gets the card now (the Telegram desk's "major")
+ *   --rest --state <file>       the card for the languages left out, with the headlines current by now;
+ *                               nothing is sent if that card is no longer the active one
  *   --source <name>             default "World Monitor"
  *   --landing <dir>             the landing repo (default ../monitor-landing-web next to this repo)
  */
@@ -125,6 +130,8 @@ function cardWords() {
     return {
       title: words.en.title,
       titles,
+      // The languages the landing translates every article into: the ones worth waiting for.
+      translated: Array.isArray(words.priority) ? words.priority : [],
       location: option('--location') || words.en.topic || null,
       // The landing repo owns the site's address; no host is named here (the relay build catalogues every host in scripts/).
       link: typeof words.link === 'string' ? words.link : '',
@@ -132,13 +139,26 @@ function cardWords() {
   }
   const title = option('--title');
   if (!title) fail('give --slug <discover-article-slug> or --title "Headline"');
-  return { title, titles: { en: title }, location: option('--location') || null, link: option('--link') || '' };
+  return { title, titles: { en: title }, translated: [], location: option('--location') || null, link: option('--link') || '' };
 }
+
+/** One line for the caller (the desk's job reads it); the rest of the output is for a person. */
+const summary = (o) => console.log(`SUMMARY ${JSON.stringify(o)}`);
 
 async function main() {
   const words = cardWords();
   const source = option('--source') || 'World Monitor';
-  const alertId = deriveAlertId(words.link, words.title);
+  const stateFile = option('--state');
+  const rest = flag('--rest');
+  const defer = flag('--defer-untranslated');
+  if ((rest || defer) && !stateFile) fail('--rest and --defer-untranslated need --state <file>');
+  let state = null;
+  if (rest) {
+    try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { fail(`cannot read ${stateFile}`); }
+    if (!state || !state.alertId || !Array.isArray(state.deferred)) fail(`${stateFile} is not a state file of this script`);
+  }
+  // The second wave belongs to the card the first one started, whatever the headline reads by now.
+  const alertId = state ? state.alertId : deriveAlertId(words.link, words.title);
   const redis = createUpstashCommandClient({ url: env.UPSTASH_REDIS_REST_URL, token: env.UPSTASH_REDIS_REST_TOKEN, timeoutMs: 15_000 });
   const translate = async (_title, langs) => Object.fromEntries(langs.map((l) => [l, words.titles[contentLanguage(l)] || words.titles.en]));
 
@@ -162,6 +182,9 @@ async function main() {
   let active = null;
   try { active = activeRaw ? (typeof activeRaw === 'string' ? JSON.parse(activeRaw) : activeRaw) : null; } catch { active = null; }
 
+  // Left for the second wave: a language the landing translates whose headline is not there yet.
+  const waits = (lang) => lang !== 'en' && !words.titles[contentLanguage(lang)] && words.translated.includes(contentLanguage(lang));
+  const deferred = defer ? Object.keys(byLang).filter(waits) : [];
   const own = Object.keys(byLang).filter((l) => l === 'en' || words.titles[contentLanguage(l)]);
   const english = Object.keys(byLang).filter((l) => !own.includes(l));
   const count = (ls) => ls.sort((a, b) => byLang[b] - byLang[a]).map((l) => `${l} ${byLang[l]}`).join(', ');
@@ -170,7 +193,9 @@ async function main() {
   console.log(`          ${[words.location, source].filter(Boolean).join(' · ')}${words.link ? `  →  ${words.link}` : ''}`);
   console.log(`Devices:  ${kept.length} of ${tokens.length} push-to-start tokens (${tokens.length - kept.length} skipped: Push Alerts off)`);
   console.log(`          own language: ${count(own) || '-'}`);
-  if (english.length) console.log(`          in English (no current translation): ${count(english)}`);
+  if (english.length) console.log(`          in English (no current translation): ${count(english.filter((l) => !deferred.includes(l))) || '-'}`);
+  if (deferred.length) console.log(`          later, once translated: ${count(deferred)}`);
+  if (rest) console.log(`          this run: only ${state.deferred.join(', ')} (left out of the first wave)`);
   console.log(`Now:      ${active ? `active card "${String(active.title).slice(0, 70)}" (${Math.round((Date.now() - Number(active.startedAtMs)) / 60000)} min old) will be ended` : 'no active card'}`
     + `${lastStart ? `; last start ${Math.round((Date.now() - Number(lastStart)) / 60000)} min ago (cooldown overridden)` : ''}`);
   if (started && !flag('--again')) console.log('          this headline already started a card in the last 36 h: add --again to send it once more');
@@ -204,7 +229,34 @@ async function main() {
   }
 
   if (!SEND) return console.log('Dry run: nothing sent. Add --send.');
-  if (started && !flag('--again')) fail('already started (see above)');
+
+  // Second wave: the same card (id and start time) for the languages that waited. Straight to APNs,
+  // no Redis state: the relay already holds this card as the active one.
+  if (rest) {
+    if (!active || active.alertId !== alertId) {
+      console.log('The card is no longer the active one: nothing sent.');
+      return summary({ wave: 'rest', sent: 0, attempted: 0, skipped: 'not-active' });
+    }
+    const wanted = new Set(state.deferred);
+    const targets = tokens.filter((t, i) => kept.includes(t) && wanted.has(typeof langs[i] === 'string' ? langs[i] : 'en'));
+    let sent = 0;
+    const english = new Set();
+    for (const token of targets) {
+      const lang = langs[tokens.indexOf(token)];
+      const title = words.titles[contentLanguage(lang)];
+      if (!title) english.add(lang);
+      const contentState = buildContentState({ title: title || words.title, source, location: words.location, link: words.link, reports: 1 });
+      const r = await sender.sendStart(token, { alertId, startedAt: active.startedAt, contentState });
+      if (r.ok) sent += 1;
+    }
+    console.log(`Result:   second wave sent to ${sent}/${targets.length} tokens`);
+    return summary({ wave: 'rest', sent, attempted: targets.length, english: [...english] });
+  }
+
+  if (started && !flag('--again')) {
+    summary({ wave: 'first', sent: 0, attempted: 0, failed: 'already-started' });
+    fail('already started (see above)');
+  }
 
   // Our own limits, lifted for a major story: the start cooldown, and with --again this headline's marker.
   const clear = [['DEL', KEY_LAST_START]];
@@ -215,9 +267,17 @@ async function main() {
   await redis.pipeline(clear);
 
   const dispatcher = createLiveActivityDispatcher({ redis, sender, translate, optedOut: async () => off, dailyStartCap: 0, log: console });
-  const result = await dispatcher.observeCriticalAlert({ title: words.title, link: words.link, source, location: words.location, reports: 1 });
+  const result = await dispatcher.observeCriticalAlert(
+    { title: words.title, link: words.link, source, location: words.location, reports: 1 },
+    deferred.length ? { only: (lang) => !deferred.includes(lang) } : {},
+  );
   console.log(`Result:   ${JSON.stringify(result)}`);
-  if (result.action !== 'started') process.exitCode = 1;
+  if (result.action !== 'started') {
+    process.exitCode = 1;
+    return summary({ wave: 'first', sent: 0, attempted: 0, failed: result.reason || result.action });
+  }
+  if (deferred.length) fs.writeFileSync(stateFile, JSON.stringify({ alertId, deferred, at: new Date().toISOString() }));
+  summary({ wave: 'first', sent: result.sent, attempted: result.attempted, skipped: tokens.length - kept.length, deferred });
 }
 
 main().then(() => process.exit(process.exitCode || 0), (e) => { console.error(`live-activity-major: ${e?.message || e}`); process.exit(1); });

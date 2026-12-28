@@ -402,7 +402,7 @@ function createLiveActivityDispatcher({
     return { action: 'ended', alertId, reason, ...stats };
   }
 
-  async function startRecord(record, previous) {
+  async function startRecord(record, previous, only = null) {
     const alertId = record.alertId;
     if (previous) await endRecord(previous, 'superseded');
     await writeActive(record);
@@ -419,7 +419,13 @@ function createLiveActivityDispatcher({
     } catch (e) {
       log.warn(`[LiveActivity] start count failed: ${e?.message || e}`);
     }
-    const tokens = await withoutOptedOut(await listPushToStartTokens());
+    let tokens = await withoutOptedOut(await listPushToStartTokens());
+    // The desk's script starts a major story's card language by language, each once its headline is
+    // translated (scripts/live-activity-major.cjs); the relay never passes this.
+    if (typeof only === 'function') {
+      const langs = await langsForTokens(tokens);
+      tokens = tokens.filter((token) => only(langs.get(token) || 'en', token));
+    }
     const { base, out: stateByToken } = await statesByToken(record, tokens);
     const stats = await fanOut(
       tokens,
@@ -448,8 +454,9 @@ function createLiveActivityDispatcher({
 
   /**
    * @param {{ title: string, link?: string, source?: string, location?: string|null, reports?: number, publishedAt?: number }} alert
+   * @param {{ only?: (lang: string, token: string) => boolean }} [options] only: which devices a START reaches (by their language)
    */
-  function observeCriticalAlert(alert) {
+  function observeCriticalAlert(alert, options = {}) {
     return serialized(async () => {
       const title = String(alert?.title || '').trim();
       if (!title) return { action: 'skipped', reason: 'empty-title', alertId: '' };
@@ -542,7 +549,7 @@ function createLiveActivityDispatcher({
           updatedAt: t,
           lastSeenAt: t,
         };
-        return await startRecord(record, active);
+        return await startRecord(record, active, options?.only);
       } catch (e) {
         log.warn(`[LiveActivity] observe error for ${alertId}: ${e?.message || e}`);
         return { action: 'error', reason: e?.message || String(e), alertId };

@@ -292,6 +292,16 @@ describe('observeCriticalAlert — restart-safe dedupe', () => {
     assert.equal((await dispatcher.observeCriticalAlert(story(3))).action, 'started');
   });
 
+  it('a start limited to some languages reaches only their devices', async () => {
+    const { redis, sender, dispatcher } = harness({ translate: async () => ({}) });
+    redis.seedPushToStart(PTS);
+    await redis.command(['HSET', dispatch.KEY_LANG, PTS[0], 'tr']);
+    const result = await dispatcher.observeCriticalAlert(ALERT, { only: (lang) => lang !== 'tr' });
+    assert.equal(result.action, 'started');
+    assert.equal(result.attempted, PTS.length - 1);
+    assert.ok(!sender.sent.some((x) => x.token === PTS[0]), 'the Turkish device waits for its own wave');
+  });
+
   it('a different story raised inside the cooldown is HELD, not started', async () => {
     const { redis, sender, dispatcher, clock } = harness();
     redis.seedPushToStart(PTS);
