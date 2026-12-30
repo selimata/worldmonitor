@@ -415,6 +415,26 @@ const IOS_WEBCAM_ALIASES: readonly { id: string; city: string; country: string; 
   { id: 'tehran', city: 'Tehran', country: 'Iran', source: 'middle-east' },
 ];
 
+/**
+ * The app labels its open button with the HLS host ("Open in cbsn-us.cbsnstream…")
+ * but says "Open in YouTube" when it only gets a video id. So a channel with a
+ * video id is sent without HLS, except where the video is no substitute: Fox News'
+ * is LiveNOW from FOX, a different channel, and Euronews' refuses embedding in at
+ * least some countries (player error 150 from Türkiye).
+ */
+const IOS_KEEP_HLS: ReadonlySet<string> = new Set(['fox-news', 'euronews']);
+
+/**
+ * Not in the web registry (UK only), but the shipped app always shows a BBC card
+ * and would otherwise play an old recording compiled into the binary as live.
+ */
+const IOS_ONLY_CHANNELS = [{
+  id: 'bbc-news',
+  name: 'BBC News',
+  region: 'eu',
+  hlsUrl: 'https://vs-hls-push-uk.live.fastly.md.bbci.co.uk/x=4/i=urn:bbc:pips:service:bbc_news_channel_hd/iptv_hd_abr_v1.m3u8',
+}];
+
 function buildYoutubeSources() {
   const regionOf = new Map<string, string>();
   for (const group of OPTIONAL_CHANNEL_REGIONS) {
@@ -422,7 +442,7 @@ function buildYoutubeSources() {
   }
 
   const newsChannels = OPTIONAL_LIVE_CHANNELS.map((c) => {
-    const hls = c.hlsUrl ?? DIRECT_HLS_MAP[c.id];
+    const hls = !c.fallbackVideoId || IOS_KEEP_HLS.has(c.id) ? c.hlsUrl ?? DIRECT_HLS_MAP[c.id] : undefined;
     return {
       id: c.id,
       name: c.name,
@@ -442,6 +462,7 @@ function buildYoutubeSources() {
   return {
     newsChannels: [
       ...newsChannels,
+      ...IOS_ONLY_CHANNELS,
       ...Object.entries(IOS_CHANNEL_ALIASES).flatMap(([id, source]) =>
         newsChannels.filter((c) => c.id === source).map((c) => ({ ...c, id }))),
     ],

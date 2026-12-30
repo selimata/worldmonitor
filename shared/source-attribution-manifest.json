@@ -6624,15 +6624,10 @@
       "host": "nrk-nrk1.akamaized.net",
       "provider": "nrk-nrk1.akamaized.net",
       "kind": "feed",
-      "observed": true,
+      "observed": false,
       "license": "Excluded: live-video playback transport; channel/provider terms apply separately",
       "attribution": "Excluded from the external-provider count: presentation-only HLS stream, not an ingested dataset.",
-      "status": "excluded",
-      "references": [
-        {
-          "path": "shared/live-channels-data.ts"
-        }
-      ]
+      "status": "excluded"
     },
     {
       "host": "nti.org",
@@ -8696,15 +8691,10 @@
       "host": "streaming-live.rtp.pt",
       "provider": "streaming-live.rtp.pt",
       "kind": "feed",
-      "observed": true,
+      "observed": false,
       "license": "Excluded: live-video playback transport; channel/provider terms apply separately",
       "attribution": "Excluded from the external-provider count: presentation-only HLS stream, not an ingested dataset.",
-      "status": "excluded",
-      "references": [
-        {
-          "path": "shared/live-channels-data.ts"
-        }
-      ]
+      "status": "excluded"
     },
     {
       "host": "suspilne.media",
@@ -9837,15 +9827,10 @@
       "host": "vs-hls-push-uk.live.fastly.md.bbci.co.uk",
       "provider": "vs-hls-push-uk.live.fastly.md.bbci.co.uk",
       "kind": "feed",
-      "observed": true,
+      "observed": false,
       "license": "Excluded: live-video playback transport; channel/provider terms apply separately",
       "attribution": "Excluded from the external-provider count: presentation-only HLS stream, not an ingested dataset.",
-      "status": "excluded",
-      "references": [
-        {
-          "path": "shared/live-channels-data.ts"
-        }
-      ]
+      "status": "excluded"
     },
     {
       "host": "vsquare.org",
@@ -14556,15 +14541,10 @@
       "host": "zdf-hls-19.akamaized.net",
       "provider": "zdf-hls-19.akamaized.net",
       "kind": "feed",
-      "observed": true,
+      "observed": false,
       "license": "Excluded: live-video playback transport; channel/provider terms apply separately",
       "attribution": "Excluded from the external-provider count: presentation-only HLS stream, not an ingested dataset.",
-      "status": "excluded",
-      "references": [
-        {
-          "path": "shared/live-channels-data.ts"
-        }
-      ]
+      "status": "excluded"
     },
     {
       "host": "zerkalo.io",

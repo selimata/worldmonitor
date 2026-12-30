@@ -34,6 +34,11 @@ describe('iOS bundle live sources', () => {
     assert.deepEqual(missing, []);
   });
 
+  it('sends HLS only where no matching YouTube live exists, so the button reads "Open in YouTube"', () => {
+    const hls = IOS_CHANNEL_IDS.filter((id) => newsChannels.find((c) => c.id === id)?.hlsUrl);
+    assert.deepEqual(hls.sort(), ['bbc-news', 'cbs-news', 'euronews', 'fox-news', 'kan-11', 'tagesschau24']);
+  });
+
   it('serves each id once', () => {
     for (const list of [newsChannels, webcamFeeds]) {
       assert.equal(new Set(list.map((x) => x.id)).size, list.length);
