@@ -399,30 +399,57 @@ function buildStrategicWaterways() {
   });
 }
 
+/**
+ * Ids the shipped iOS catalog uses that the web registry does not. The app falls
+ * back to a video id compiled into the binary for any id missing here, and those
+ * have all gone offline, so serve each one from its closest registry entry.
+ */
+const IOS_CHANNEL_ALIASES: Readonly<Record<string, string>> = {
+  'sky-arabia': 'sky-news-arabia',
+};
+const IOS_WEBCAM_ALIASES: readonly { id: string; city: string; country: string; source: string }[] = [
+  { id: 'iran-tehran', city: 'Tehran', country: 'Iran', source: 'middle-east' },
+  { id: 'iran-telaviv', city: 'Tel Aviv', country: 'Israel', source: 'tel-aviv' },
+  { id: 'iran-jerusalem', city: 'Jerusalem', country: 'Israel', source: 'jerusalem' },
+  { id: 'iran-multicam', city: 'Middle East', country: 'Multi', source: 'middle-east' },
+  { id: 'tehran', city: 'Tehran', country: 'Iran', source: 'middle-east' },
+];
+
 function buildYoutubeSources() {
   const regionOf = new Map<string, string>();
   for (const group of OPTIONAL_CHANNEL_REGIONS) {
     for (const id of group.channelIds) regionOf.set(id, group.key);
   }
 
+  const newsChannels = OPTIONAL_LIVE_CHANNELS.map((c) => {
+    const hls = c.hlsUrl ?? DIRECT_HLS_MAP[c.id];
+    return {
+      id: c.id,
+      name: c.name,
+      ...(regionOf.has(c.id) ? { region: regionOf.get(c.id) } : {}),
+      ...(c.fallbackVideoId ? { videoId: c.fallbackVideoId } : {}),
+      ...(hls ? { hlsUrl: hls } : {}),
+    };
+  });
+  const webcamFeeds = WEBCAM_FEEDS.map((f) => ({
+    id: f.id,
+    city: f.city,
+    country: f.country,
+    region: f.region,
+    videoId: f.fallbackVideoId,
+  }));
+
   return {
-    newsChannels: OPTIONAL_LIVE_CHANNELS.map((c) => {
-      const hls = c.hlsUrl ?? DIRECT_HLS_MAP[c.id];
-      return {
-        id: c.id,
-        name: c.name,
-        ...(regionOf.has(c.id) ? { region: regionOf.get(c.id) } : {}),
-        ...(c.fallbackVideoId ? { videoId: c.fallbackVideoId } : {}),
-        ...(hls ? { hlsUrl: hls } : {}),
-      };
-    }),
-    webcamFeeds: WEBCAM_FEEDS.map((f) => ({
-      id: f.id,
-      city: f.city,
-      country: f.country,
-      region: f.region,
-      videoId: f.fallbackVideoId,
-    })),
+    newsChannels: [
+      ...newsChannels,
+      ...Object.entries(IOS_CHANNEL_ALIASES).flatMap(([id, source]) =>
+        newsChannels.filter((c) => c.id === source).map((c) => ({ ...c, id }))),
+    ],
+    webcamFeeds: [
+      ...webcamFeeds,
+      ...IOS_WEBCAM_ALIASES.flatMap(({ id, city, country, source }) =>
+        webcamFeeds.filter((f) => f.id === source).map((f) => ({ ...f, id, city, country }))),
+    ],
   };
 }
 
