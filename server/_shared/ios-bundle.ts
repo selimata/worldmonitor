@@ -425,6 +425,17 @@ const IOS_WEBCAM_ALIASES: readonly { id: string; city: string; country: string; 
 const IOS_KEEP_HLS: ReadonlySet<string> = new Set(['fox-news', 'euronews']);
 
 /**
+ * Channels of the iOS catalog that do play HLS. They go through a redirect on our
+ * own domain, so the button reads "Open in worldmonitorapp.com" and not a CDN host.
+ * The manifests are in monitor-landing-web, pages/api/live/[id].ts: when one
+ * changes in DIRECT_HLS_MAP, change it there too.
+ */
+const IOS_BRANDED_HLS: ReadonlySet<string> = new Set([
+  'bbc-news', 'cbs-news', 'euronews', 'fox-news', 'kan-11', 'tagesschau24',
+]);
+const brandedHlsUrl = (id: string) => `https://www.worldmonitorapp.com/live/${id}.m3u8`;
+
+/**
  * Not in the web registry (UK only), but the shipped app always shows a BBC card
  * and would otherwise play an old recording compiled into the binary as live.
  */
@@ -432,7 +443,7 @@ const IOS_ONLY_CHANNELS = [{
   id: 'bbc-news',
   name: 'BBC News',
   region: 'eu',
-  hlsUrl: 'https://vs-hls-push-uk.live.fastly.md.bbci.co.uk/x=4/i=urn:bbc:pips:service:bbc_news_channel_hd/iptv_hd_abr_v1.m3u8',
+  hlsUrl: brandedHlsUrl('bbc-news'),
 }];
 
 function buildYoutubeSources() {
@@ -448,7 +459,7 @@ function buildYoutubeSources() {
       name: c.name,
       ...(regionOf.has(c.id) ? { region: regionOf.get(c.id) } : {}),
       ...(c.fallbackVideoId ? { videoId: c.fallbackVideoId } : {}),
-      ...(hls ? { hlsUrl: hls } : {}),
+      ...(hls ? { hlsUrl: IOS_BRANDED_HLS.has(c.id) ? brandedHlsUrl(c.id) : hls } : {}),
     };
   });
   const webcamFeeds = WEBCAM_FEEDS.map((f) => ({

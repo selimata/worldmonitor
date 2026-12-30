@@ -39,6 +39,13 @@ describe('iOS bundle live sources', () => {
     assert.deepEqual(hls.sort(), ['bbc-news', 'cbs-news', 'euronews', 'fox-news', 'kan-11', 'tagesschau24']);
   });
 
+  it('never shows a raw stream host on the iOS open button', () => {
+    for (const id of IOS_CHANNEL_IDS) {
+      const hlsUrl = newsChannels.find((c) => c.id === id)?.hlsUrl;
+      if (hlsUrl) assert.equal(hlsUrl, `https://www.worldmonitorapp.com/live/${id}.m3u8`);
+    }
+  });
+
   it('serves each id once', () => {
     for (const list of [newsChannels, webcamFeeds]) {
       assert.equal(new Set(list.map((x) => x.id)).size, list.length);

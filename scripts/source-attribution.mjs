@@ -787,6 +787,12 @@ const PROVIDER_OVERRIDES = {
     attribution: 'Excluded from the external-provider count: first-party push-delivery endpoint.',
     status: 'excluded',
   },
+  'www.worldmonitorapp.com': {
+    provider: 'World Monitor landing site',
+    license: 'Excluded: World Monitor own web application',
+    attribution: 'Excluded from the external-provider count: first-party redirect to live streams for the iOS app.',
+    status: 'excluded',
+  },
   'worldmonitor.app': {
     provider: 'World Monitor web app',
     license: 'Excluded: World Monitor own web application',
@@ -862,10 +868,12 @@ const PROVIDER_OVERRIDES = {
 // a provider-bearing override a separate, explicit lifecycle event instead of
 // something `--write` can silently normalize into the manifest.
 export const PROVIDER_IDENTITY_REVIEW = Object.freeze({
+  // 2026-12-30: register www.worldmonitorapp.com as first-party; the iOS bundle
+  // points at its /live/<id>.m3u8 redirects.
   // 2026-12-21: add EMSC-CSEM SeismicPortal (www.seismicportal.eu) for
   // earthquakes, as upstream did in PR #12724; its terms page grants CC BY 4.0,
   // commercial use included.
-  sha256: '7259109a97a153b23fb40aa5e6fff6a08e1a211648b0688e1fc9473aca1be5d1',
+  sha256: '6acd20ca0e9fea897f425d2194d255c21c278560ce9ee69337a6a77ea98c4199',
   reason: 'Register the two hosts introduced by moving the cache off managed Upstash onto a self-hosted Redis. backboard.railway.app is Railway\'s GraphQL control plane, reached only by the provisioning and cutover scripts that stand up that Redis. redis-rest.railway.internal is the private-network address of this project\'s own REST proxy in front of it — it carries the cache, so every value behind it is already attributed to the upstream provider that produced it. Both are excluded, so neither adds an external provider; they are named because control-plane and first-party transport hosts have no suffix rule that reaches them. Prior epoch: register world-monitor-app.vercel.app as first-party, since the broadcast push hook posts to its /api/push/send and the `.worldmonitor.app` suffix rule cannot reach a vercel.app domain. Epoch before that: keep Toronto Police Service C4S live-dispatch on services.arcgis.com distinct from Toronto Police Service Open Data on data.tps.ca and www.tps.ca, so live CAD is not catalogued as Open Data / geopolitics.',
   // A URL cited here is scanned like any other: this file sits inside
   // SOURCE_ROOTS, so citing a host that is not already a registered source

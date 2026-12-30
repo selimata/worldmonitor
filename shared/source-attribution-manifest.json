@@ -14235,6 +14235,20 @@
       ]
     },
     {
+      "host": "www.worldmonitorapp.com",
+      "provider": "World Monitor landing site",
+      "kind": "structured",
+      "observed": true,
+      "license": "Excluded: World Monitor own web application",
+      "attribution": "Excluded from the external-provider count: first-party redirect to live streams for the iOS app.",
+      "status": "excluded",
+      "references": [
+        {
+          "path": "server/_shared/ios-bundle.ts"
+        }
+      ]
+    },
+    {
       "host": "www.ycombinator.com",
       "provider": "www.ycombinator.com",
       "kind": "feed+structured",
