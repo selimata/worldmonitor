@@ -314,7 +314,9 @@ const RPC_CACHE_TIER: Record<string, CacheTier> = {
   '/api/research/v1/list-hackernews-items': 'slow',
   '/api/intelligence/v1/get-country-risk': 'slow',
   '/api/intelligence/v1/get-risk-scores': 'slow',
-  '/api/intelligence/v1/get-pizzint-status': 'slow',
+  // 'fast', not 'slow': the key behind it has gone blind more than once, and
+  // an hour-long CDN copy of a blind reading outlived the outage itself.
+  '/api/intelligence/v1/get-pizzint-status': 'fast',
   '/api/intelligence/v1/classify-event': 'static',
   '/api/intelligence/v1/search-gdelt-documents': 'slow',
   '/api/infrastructure/v1/get-cable-health': 'slow',

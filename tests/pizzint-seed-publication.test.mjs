@@ -28,17 +28,22 @@ const PPA_FIXTURE_HTML = '<html><body>'
   + '<a aria-label="Domino&#x27;s Pizza, 4 percent, QUIET" href="/locations/dominos-pizza">x</a>'
   + '</body></html>';
 
-function harness() {
+function harness(env = {}) {
   const state = {
     source: validResponse, sourceDown: false, writes: [], warnings: [], cache: new Map(), now: 1_790_335_140_000, failPayload: false,
-    urls: [], gdelt: { ok: true, status: 200, json: async () => ({}) },
+    urls: [], telegram: [], telegramDown: false, gdelt: { ok: true, status: 200, json: async () => ({}) },
     ppa: { ok: true, status: 200, text: async () => PPA_NO_MATCH_HTML },
   };
   class Clock extends Date { static now() { return state.now; } }
   const context = vm.createContext({
-    Date: Clock, AbortSignal, CHROME_UA: 'test', console: { log() {}, warn: (...args) => state.warnings.push(args) },
-    fetch: async (url) => {
+    Date: Clock, AbortSignal, CHROME_UA: 'test', process: { env }, UPSTASH_ENABLED: true, console: { log() {}, warn: (...args) => state.warnings.push(args) },
+    fetch: async (url, init) => {
       state.urls.push(url);
+      if (url.includes('api.telegram.org')) {
+        if (state.telegramDown) return { ok: false, status: 502 };
+        state.telegram.push(JSON.parse(init.body));
+        return { ok: true, status: 200 };
+      }
       if (url.includes('dashboard-data')) {
         if (state.sourceDown) throw new Error('fetch failed');
         return { ok: true, json: async () => state.source };
@@ -358,4 +363,80 @@ test('with pizzint.watch fully down and a cold cache, the static snapshot closes
     'District (static hours 11–23) is closed at 07:39; PPA\'s Domino\'s has no snapshot and keeps its reading',
   );
   assert.equal(pizzint.locationsOpen, 1);
+});
+
+// ── Local writer + watchdog ──────────────────────────────────
+
+const OPS_ENV = { OPS_TELEGRAM_BOT_TOKEN: 'bot-token', OPS_TELEGRAM_CHAT_ID: '42' };
+const alarmKey = 'intelligence:pizzint:alarm:v1';
+function localReading(state, ageMs, venues = 6) {
+  const locations = Array.from({ length: venues }, (_, i) => ({ placeId: `v${i}`, name: `Venue ${i}`, dataSource: 'besttime', isClosedNow: false }));
+  state.cache.set(payloadKey, {
+    data: { _seed: { fetchedAt: state.now - ageMs, recordCount: venues, sourceVersion: 'worldmonitor.app-local', schemaVersion: 1, state: 'OK' }, data: { pizzint: { locations }, tensionPairs: [] } },
+    expiresAt: state.now + 1_800_000,
+  });
+}
+function blindSource(state) {
+  state.now = Date.UTC(2026, 8, 25, 23, 39);
+  state.source = emptyResponse;
+  state.ppa = { ok: true, status: 200, text: async () => PPA_FIXTURE_HTML };
+}
+
+test('a fresh local-writer reading is not overwritten by the fallback, and raises no alarm', async () => {
+  const { state, seed } = harness(OPS_ENV);
+  blindSource(state);
+  localReading(state, 120_000);
+  await seed();
+  assert.equal(state.cache.get(payloadKey).data._seed.sourceVersion, 'worldmonitor.app-local');
+  assert.equal(state.cache.get(payloadKey).data.data.pizzint.locations.length, 6);
+  assert.ok(!state.urls.some((u) => u.includes('pentagonpizzaalert.com')), 'fallback not even fetched');
+  assert.deepEqual(state.telegram, []);
+});
+
+test('a local-writer reading older than ten minutes gives way to the fallback, which alarms once and recovers once', async () => {
+  const { state, seed } = harness(OPS_ENV);
+  blindSource(state);
+  localReading(state, 11 * 60_000);
+  await seed();
+  assert.equal(state.cache.get(payloadKey).data.data.pizzint.locations[0].dataSource, 'pentagonpizzaalert.com');
+  assert.equal(state.telegram.length, 1);
+  assert.equal(state.telegram[0].chat_id, '42');
+  assert.match(state.telegram[0].text, /bozuk.*yedek kaynak/);
+
+  state.now += 600_000;
+  await seed();
+  assert.equal(state.telegram.length, 1, 'still bad: no second message');
+
+  state.now += 600_000;
+  localReading(state, 60_000);
+  await seed();
+  assert.equal(state.telegram.length, 2);
+  assert.match(state.telegram[1].text, /düzeldi \(20 dk/);
+  assert.equal(state.cache.get(alarmKey).data.problem, null);
+});
+
+test('a failed Telegram send is retried on the next tick', async () => {
+  const { state, seed } = harness(OPS_ENV);
+  blindSource(state);
+  state.telegramDown = true;
+  await seed();
+  assert.equal(state.cache.has(alarmKey), false, 'state not stored, so the alarm is still owed');
+  state.telegramDown = false;
+  state.now += 600_000;
+  await seed();
+  assert.equal(state.telegram.length, 1);
+});
+
+test('the watchdog flags a short or unread venue list whoever wrote it, and stays off without its two env vars', async () => {
+  const { state, seed } = harness(OPS_ENV);
+  blindSource(state);
+  localReading(state, 60_000, 4);
+  await seed();
+  assert.match(state.telegram[0].text, /4 mekân var \(beklenen 6\)/);
+
+  const off = harness();
+  blindSource(off.state);
+  await off.seed();
+  assert.deepEqual(off.state.telegram, []);
+  assert.equal(off.state.cache.has(alarmKey), false);
 });

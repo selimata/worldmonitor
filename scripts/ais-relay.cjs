@@ -8203,6 +8203,80 @@ async function fetchPentagonPizzaAlert(pizzintWatchRows = [], cachedHours = null
   };
 }
 
+// ── PizzINT watchdog ──────────────────────────────────────────
+// The panel has gone blind three times and each time a reader told us first.
+// After every seed tick, look at what the key actually holds — whoever wrote
+// it — and message the ops chat once when it turns bad and once when it
+// recovers. The state lives in Redis so a redeploy does not repeat the alarm.
+const PIZZINT_ALARM_KEY = 'intelligence:pizzint:alarm:v1';
+const PIZZINT_ALARM_TTL = 30 * 24 * 60 * 60;
+const PIZZINT_EXPECTED_VENUES = 6;
+const PIZZINT_MAX_AGE_MS = 15 * 60 * 1000;
+const OPS_TELEGRAM_BOT_TOKEN = process.env.OPS_TELEGRAM_BOT_TOKEN || '';
+const OPS_TELEGRAM_CHAT_ID = process.env.OPS_TELEGRAM_CHAT_ID || '';
+let pizzintAlarmUnconfiguredLogged = false;
+
+/** Null when the reading is good, otherwise a short reason for the ops chat. */
+function pizzintProblem(current, nowMs) {
+  const locations = current?.data?.pizzint?.locations;
+  if (!Array.isArray(locations) || locations.length === 0) return 'anahtar boş (hiç mekân yok)';
+  const ageMs = nowMs - Number(current?._seed?.fetchedAt);
+  if (!(ageMs >= 0) || ageMs > PIZZINT_MAX_AGE_MS) {
+    return `veri eski (${Number.isFinite(ageMs) ? Math.round(ageMs / 60000) : '?'} dk)`;
+  }
+  if (locations.some((l) => l.dataSource === 'pentagonpizzaalert.com')) {
+    return `yedek kaynak yayında (pentagonpizzaalert.com, ${locations.length} mekân)`;
+  }
+  // pizzint.watch's blind shape (2026-10-20): every row present, none read.
+  if (locations.every((l) => !l.dataSource || l.dataSource === 'none')) {
+    return `hiçbir mekânda okuma yok (${locations.length} mekân)`;
+  }
+  if (locations.length < PIZZINT_EXPECTED_VENUES) {
+    return `${locations.length} mekân var (beklenen ${PIZZINT_EXPECTED_VENUES})`;
+  }
+  return null;
+}
+
+async function sendOpsTelegram(text) {
+  const resp = await fetch(`https://api.telegram.org/bot${OPS_TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: OPS_TELEGRAM_CHAT_ID, text, disable_web_page_preview: true }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!resp.ok) throw new Error(`Telegram HTTP ${resp.status}`);
+}
+
+async function checkPizzintHealth() {
+  if (!UPSTASH_ENABLED) return;
+  if (!OPS_TELEGRAM_BOT_TOKEN || !OPS_TELEGRAM_CHAT_ID) {
+    if (!pizzintAlarmUnconfiguredLogged) {
+      pizzintAlarmUnconfiguredLogged = true;
+      console.log('[PizzINT] Watchdog off: OPS_TELEGRAM_BOT_TOKEN / OPS_TELEGRAM_CHAT_ID not set');
+    }
+    return;
+  }
+  // A failed read says nothing about the reading: stay quiet, look again next tick.
+  let readFailed = false;
+  const current = await upstashGet(PIZZINT_REDIS_KEY, () => { readFailed = true; });
+  const state = await upstashGet(PIZZINT_ALARM_KEY, () => { readFailed = true; });
+  if (readFailed) return;
+
+  const now = Date.now();
+  const problem = pizzintProblem(current, now);
+  const wasBad = Boolean(state?.problem);
+  if (Boolean(problem) === wasBad) return;
+
+  const source = current?._seed?.sourceVersion || 'bilinmiyor';
+  const text = problem
+    ? `🍕⚠️ Pizza endeksi bozuk: ${problem}. Son yazan: ${source}.`
+    : `🍕✅ Pizza endeksi düzeldi (${Math.round((now - Number(state.since)) / 60000)} dk sürdü). Son yazan: ${source}.`;
+  // Sent before the state is stored: a failed send is retried on the next tick.
+  await sendOpsTelegram(text);
+  await upstashSet(PIZZINT_ALARM_KEY, problem ? { problem, since: now } : { problem: null, since: now }, PIZZINT_ALARM_TTL);
+  console.log(`[PizzINT] Watchdog: ${problem ? `ALERT sent (${problem})` : 'recovery sent'}`);
+}
+
 async function seedPizzint() {
   if (pizzintSeedInFlight) return;
   pizzintSeedInFlight = true;
@@ -8310,6 +8384,7 @@ async function seedPizzint() {
     console.warn('[PizzINT] Seed error:', e?.message || e);
   } finally {
     pizzintSeedInFlight = false;
+    await checkPizzintHealth().catch((e) => console.warn('[PizzINT] Health check error:', e?.message || e));
   }
 }
 
