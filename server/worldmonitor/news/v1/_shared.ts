@@ -153,6 +153,37 @@ Rules:
   return { systemPrompt, userPrompt };
 }
 
+/**
+ * Prompt for one story whose article description is known: three short
+ * paragraphs instead of the two-sentence brief. Only used with a non-empty
+ * body, because a headline alone does not carry enough to write this much
+ * without inventing details. Inputs must be pre-sanitised by the caller.
+ */
+export function buildStoryAnalysisPrompts(
+  headline: string,
+  body: string,
+  opts: { geoContext: string; lang: string },
+): { systemPrompt: string; userPrompt: string } {
+  const langInstruction = opts.lang && opts.lang !== 'en'
+    ? `\nIMPORTANT: Output the analysis in ${opts.lang.toUpperCase()} language.`
+    : '';
+  return {
+    systemPrompt: `Current date: ${new Date().toISOString().split('T')[0]}.
+
+Analyze the news story below in exactly 3 short paragraphs separated by a blank line, 70 to 100 words in total.
+Paragraph 1: what happened and where.
+Paragraph 2: why it matters.
+Paragraph 3: what to watch next.
+Rules:
+- Take every name, number, date, quote and cause from the headline or its context. NEVER invent one
+- When the context does not give a cause or a consequence, say it is not yet known or word it as a possibility
+- Use the region only if it fits the story
+- No headings, no bullet points, no paragraph labels, no meta-commentary
+- NEVER start with "Breaking news", "Good evening", "Tonight", or TV-style openings${langInstruction}`,
+    userPrompt: `Headline: ${headline}\nContext: ${body.slice(0, MAX_BODY_LEN)}${opts.geoContext ? `\nRegion: ${opts.geoContext}` : ''}`,
+  };
+}
+
 // ========================================================================
 // SummarizeArticle: Provider credential resolution (canonical source)
 // ========================================================================

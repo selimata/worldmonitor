@@ -4,11 +4,12 @@ import type {
   SummarizeArticleResponse,
 } from '../../../../src/generated/server/worldmonitor/news/v1/service_server';
 
-import { cachedFetchJsonWithMeta } from '../../../_shared/redis';
+import { cachedFetchJsonWithMeta, getCachedJson } from '../../../_shared/redis';
 import {
   CACHE_TTL_SECONDS,
   MAX_BODY_LEN,
   buildArticlePrompts,
+  buildStoryAnalysisPrompts,
   getProviderCredentials,
   getCacheKey,
   selectUniqueHeadlinePairs,
@@ -84,6 +85,30 @@ function needsServerFallback(request: Request): boolean {
   return request.headers.get('x-wm-client')?.trim().toLowerCase() === 'ios';
 }
 
+const MAX_HEADLINE_LEN = 500;
+// The digest the iOS news list is drawn from.
+const IOS_DIGEST_KEY = 'news:digest:v1:full:en';
+
+/**
+ * The article description the feed digest holds for a headline, or ''. The iOS
+ * app sends the headline alone, and that is too little to ground an analysis.
+ */
+async function findDigestSnippet(headline: string): Promise<string> {
+  const digest = await getCachedJson(IOS_DIGEST_KEY).catch(() => null) as {
+    categories?: Record<string, { items?: Array<{ title?: unknown; snippet?: unknown }> }>;
+  } | null;
+  for (const bucket of Object.values(digest?.categories ?? {})) {
+    for (const item of bucket?.items ?? []) {
+      if (typeof item?.title !== 'string' || typeof item.snippet !== 'string' || !item.snippet) continue;
+      // Same clean-up the request's headline went through, so the two compare.
+      if ((sanitizeHeadlinesLight([item.title.slice(0, MAX_HEADLINE_LEN)])[0] ?? '') === headline) {
+        return sanitizeForPrompt(item.snippet.slice(0, MAX_BODY_LEN));
+      }
+    }
+  }
+  return '';
+}
+
 interface CachedSummary {
   summary: string;
   model: string;
@@ -117,7 +142,6 @@ export async function summarizeArticle(
   // billing question.
 
   const MAX_HEADLINES = 10;
-  const MAX_HEADLINE_LEN = 500;
   const MAX_GEO_CONTEXT_LEN = 2000;
 
   // Bounded raw headlines — used for cache key so browser/server keys agree.
@@ -218,7 +242,11 @@ export async function summarizeArticle(
   }
 
   try {
-    const cacheKey = getCacheKey(headlines, mode, sanitizedGeoContext, variant, lang, systemAppend || undefined, bodies);
+    // iOS opens one story at a time and has room for more than two sentences.
+    // Its own cache key: the web's brief of the same headline is a shorter text.
+    const wantsAnalysis = serverFallback && mode === 'brief' && headlines.length === 1;
+    const cacheKey = getCacheKey(headlines, mode, sanitizedGeoContext, variant, lang, systemAppend || undefined, bodies)
+      + (wantsAnalysis ? ':story-analysis' : '');
 
     // Single atomic call — source tracking happens inside cachedFetchJsonWithMeta,
     // eliminating the TOCTOU race between a separate getCachedJson and cachedFetchJson.
@@ -288,13 +316,20 @@ export async function summarizeArticle(
         const promptHeadlines = nonEmpty.map((p) => p.h);
         const uniqueHeadlines = uniquePairs.map((p) => p.h);
         const uniqueBodies = uniquePairs.map((p) => p.b);
-        const { systemPrompt, userPrompt } = buildArticlePrompts(promptHeadlines, uniqueHeadlines, {
-          mode,
-          geoContext: sanitizedGeoContext,
-          variant,
-          lang,
-          bodies: uniqueBodies,
-        });
+        const storyBody = wantsAnalysis
+          ? uniqueBodies[0] || await findDigestSnippet(headlines[0]!)
+          : '';
+        // No description, no analysis: the two-sentence brief stays.
+        const { systemPrompt, userPrompt } = storyBody
+          ? buildStoryAnalysisPrompts(uniqueHeadlines[0]!, storyBody, { geoContext: sanitizedGeoContext, lang })
+          : buildArticlePrompts(promptHeadlines, uniqueHeadlines, {
+            mode,
+            geoContext: sanitizedGeoContext,
+            variant,
+            lang,
+            bodies: uniqueBodies,
+          });
+        const maxTokens = storyBody ? 700 : 400;
 
         const sanitizedAppend = systemAppend ? sanitizeForPrompt(systemAppend) : '';
         const effectiveSystemPrompt = sanitizedAppend
@@ -318,10 +353,10 @@ export async function summarizeArticle(
               // At 100 the Groq dashboard showed every gpt-oss-20b call returning
               // completion_tokens exactly 100 — the cap — with empty content: the
               // reasoning consumed the whole budget before a word of the answer.
-              // The summary itself cannot grow to fill this; the prompt caps it at
-              // two sentences and a non-reasoning model still stops where it
+              // The text itself cannot grow to fill this; the prompt caps its
+              // length and a non-reasoning model still stops where it
               // stopped before. Only the thinking has room now.
-              max_tokens: 400,
+              max_tokens: maxTokens,
               top_p: 0.9,
               ...extraBody,
             }),
@@ -382,7 +417,7 @@ export async function summarizeArticle(
             { role: 'user', content: userPrompt },
           ],
           temperature: 0.3,
-          maxTokens: 400,
+          maxTokens,
           timeoutMs: CHAIN_BUDGET_MS - (Date.now() - startedAt),
           providerOrder: FALLBACK_PROVIDERS.filter((name) => name !== provider),
           modelOverrides: { anthropic: FALLBACK_CLAUDE_MODEL },
