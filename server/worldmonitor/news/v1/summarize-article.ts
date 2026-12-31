@@ -24,7 +24,7 @@ import {
   markRetryableResponse,
   setResponseHeader,
 } from '../../../_shared/response-headers';
-import { stripThinkingTags } from '../../../_shared/llm';
+import { callLlm, stripThinkingTags } from '../../../_shared/llm';
 import { buildLlmCallEvent, deliverUsageEvents } from '../../../_shared/usage';
 
 // Best-effort llm_call telemetry (#4895). This handler bypasses callLlm (the
@@ -62,6 +62,31 @@ export const PROMPT_ECHO = /^(summarize the top story|summarize the key|rules:|h
 export function hasReasoningPreamble(text: string): boolean {
   const trimmed = text.trim();
   return TASK_NARRATION.test(trimmed) || PROMPT_ECHO.test(trimmed);
+}
+
+// ======================================================================
+// Server-side fallback for clients without a provider chain of their own
+// ======================================================================
+
+// The web client walks its own provider chain, one request per provider. The
+// iOS app names a single provider and shows whatever comes back, so a dead
+// provider there means no summary at all. For it the server continues the chain.
+const FALLBACK_PROVIDERS = ['openrouter', 'groq', 'anthropic'];
+// The Edge runtime must start responding within 25s, so the requested provider
+// and the fallback share one budget below that.
+const CHAIN_BUDGET_MS = 22_000;
+const CHAIN_PRIMARY_TIMEOUT_MS = 10_000;
+
+function needsServerFallback(request: Request): boolean {
+  return request.headers.get('x-wm-client')?.trim().toLowerCase() === 'ios';
+}
+
+interface CachedSummary {
+  summary: string;
+  model: string;
+  tokens: number;
+  /** Set when a provider other than the requested one answered. */
+  provider?: string;
 }
 
 // ======================================================================
@@ -172,6 +197,7 @@ export async function summarizeArticle(
   }
 
   const { apiUrl, model, headers: providerHeaders, extraBody } = credentials;
+  const serverFallback = needsServerFallback(ctx.request);
 
   // Request validation
   if (!headlines || !Array.isArray(headlines) || headlines.length === 0) {
@@ -193,11 +219,12 @@ export async function summarizeArticle(
 
     // Single atomic call — source tracking happens inside cachedFetchJsonWithMeta,
     // eliminating the TOCTOU race between a separate getCachedJson and cachedFetchJson.
-    const { data: result, source } = await cachedFetchJsonWithMeta<{ summary: string; model: string; tokens: number }>(
+    const { data: result, source } = await cachedFetchJsonWithMeta<CachedSummary>(
       cacheKey,
       CACHE_TTL_SECONDS,
       async () => {
-        if (!(await isProviderAvailable(apiUrl))) return null;
+        const startedAt = Date.now();
+        if (!serverFallback && !(await isProviderAvailable(apiUrl))) return null;
         // Full injection sanitization applied at prompt-build time only.
         // Headlines are re-sanitized here (not at cache-key time) so that
         // the cache key stays aligned with the browser while the actual
@@ -271,75 +298,113 @@ export async function summarizeArticle(
           ? `${systemPrompt}\n\n---\n\n${sanitizedAppend}`
           : systemPrompt;
 
-        const llmStartMs = Date.now();
-        const llmPromptChars = effectiveSystemPrompt.length + userPrompt.length;
-        const response = await fetch(apiUrl, {
-          method: 'POST',
-          headers: { ...providerHeaders, 'User-Agent': CHROME_UA },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: 'system', content: effectiveSystemPrompt },
-              { role: 'user', content: userPrompt },
-            ],
-            temperature: 0.3,
-            // A reasoning model bills its thinking against this same ceiling.
-            // At 100 the Groq dashboard showed every gpt-oss-20b call returning
-            // completion_tokens exactly 100 — the cap — with empty content: the
-            // reasoning consumed the whole budget before a word of the answer.
-            // The summary itself cannot grow to fill this; the prompt caps it at
-            // two sentences and a non-reasoning model still stops where it
-            // stopped before. Only the thinking has room now.
-            max_tokens: 400,
-            top_p: 0.9,
-            ...extraBody,
-          }),
-          signal: AbortSignal.timeout(25_000),
+        const callRequestedProvider = async (): Promise<CachedSummary | null> => {
+          const llmStartMs = Date.now();
+          const llmPromptChars = effectiveSystemPrompt.length + userPrompt.length;
+          const response = await fetch(apiUrl, {
+            method: 'POST',
+            headers: { ...providerHeaders, 'User-Agent': CHROME_UA },
+            body: JSON.stringify({
+              model,
+              messages: [
+                { role: 'system', content: effectiveSystemPrompt },
+                { role: 'user', content: userPrompt },
+              ],
+              temperature: 0.3,
+              // A reasoning model bills its thinking against this same ceiling.
+              // At 100 the Groq dashboard showed every gpt-oss-20b call returning
+              // completion_tokens exactly 100 — the cap — with empty content: the
+              // reasoning consumed the whole budget before a word of the answer.
+              // The summary itself cannot grow to fill this; the prompt caps it at
+              // two sentences and a non-reasoning model still stops where it
+              // stopped before. Only the thinking has room now.
+              max_tokens: 400,
+              top_p: 0.9,
+              ...extraBody,
+            }),
+            signal: AbortSignal.timeout(serverFallback ? CHAIN_PRIMARY_TIMEOUT_MS : 25_000),
+          });
+
+          if (!response.ok) {
+            const errorText = await response.text();
+            console.error(`[SummarizeArticle:${provider}] API error:`, response.status, errorText);
+            recordModelFailure(apiUrl, model, response.status, errorText);
+            await emitSummarizeLlmEvent({ provider, model, ok: false, durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, reason: `http_${response.status}` });
+            throw new Error(response.status === 429 ? 'Rate limited' : `${provider} API error`);
+          }
+
+          // HTTP success proves provider/model compatibility. Summary validation
+          // below is an application-level concern and must not preserve a stale
+          // model-rejection streak.
+          recordModelSuccess(apiUrl, model);
+
+          const data = await response.json() as any;
+          const tokens = (data.usage?.total_tokens as number) || 0;
+          const usage = data.usage as { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number } | undefined;
+          const message = data.choices?.[0]?.message;
+          const rawText = typeof message?.content === 'string' ? message.content.trim() : '';
+          const rawContent = stripThinkingTags(rawText);
+
+          if (['brief', 'analysis'].includes(mode) && rawContent.length < 20) {
+            console.warn(`[SummarizeArticle:${provider}] Output too short after stripping (${rawContent.length} chars), rejecting`);
+            await emitSummarizeLlmEvent({ provider, model, ok: false, durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, usage, reason: 'stripped_empty' });
+            return null;
+          }
+
+          if (['brief', 'analysis'].includes(mode) && hasReasoningPreamble(rawContent)) {
+            console.warn(`[SummarizeArticle:${provider}] Reasoning preamble detected, rejecting`);
+            await emitSummarizeLlmEvent({ provider, model, ok: false, durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, usage, reason: 'validate_reject' });
+            return null;
+          }
+
+          await emitSummarizeLlmEvent({ provider, model, ok: Boolean(rawContent), durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, usage, reason: rawContent ? '' : 'empty' });
+          return rawContent ? { summary: rawContent, model, tokens } : null;
+        };
+
+        if (!serverFallback) return callRequestedProvider();
+
+        let requestedError: unknown;
+        try {
+          if (isModelUsable(apiUrl, model) && await isProviderAvailable(apiUrl)) {
+            const summary = await callRequestedProvider();
+            if (summary) return summary;
+          }
+        } catch (err) {
+          requestedError = err;
+        }
+
+        const answer = await callLlm({
+          messages: [
+            { role: 'system', content: effectiveSystemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.3,
+          maxTokens: 400,
+          timeoutMs: CHAIN_BUDGET_MS - (Date.now() - startedAt),
+          providerOrder: FALLBACK_PROVIDERS.filter((name) => name !== provider),
+          stage: 'summarize-article',
+          validate: (content) => !['brief', 'analysis'].includes(mode)
+            || (content.length >= 20 && !hasReasoningPreamble(content)),
         });
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          console.error(`[SummarizeArticle:${provider}] API error:`, response.status, errorText);
-          recordModelFailure(apiUrl, model, response.status, errorText);
-          await emitSummarizeLlmEvent({ provider, model, ok: false, durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, reason: `http_${response.status}` });
-          throw new Error(response.status === 429 ? 'Rate limited' : `${provider} API error`);
+        if (answer) {
+          return {
+            summary: answer.content,
+            model: answer.model,
+            tokens: answer.tokens,
+            provider: answer.provider,
+          };
         }
-
-        // HTTP success proves provider/model compatibility. Summary validation
-        // below is an application-level concern and must not preserve a stale
-        // model-rejection streak.
-        recordModelSuccess(apiUrl, model);
-
-        const data = await response.json() as any;
-        const tokens = (data.usage?.total_tokens as number) || 0;
-        const usage = data.usage as { total_tokens?: number; prompt_tokens?: number; completion_tokens?: number } | undefined;
-        const message = data.choices?.[0]?.message;
-        const rawText = typeof message?.content === 'string' ? message.content.trim() : '';
-        const rawContent = stripThinkingTags(rawText);
-
-        if (['brief', 'analysis'].includes(mode) && rawContent.length < 20) {
-          console.warn(`[SummarizeArticle:${provider}] Output too short after stripping (${rawContent.length} chars), rejecting`);
-          await emitSummarizeLlmEvent({ provider, model, ok: false, durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, usage, reason: 'stripped_empty' });
-          return null;
-        }
-
-        if (['brief', 'analysis'].includes(mode) && hasReasoningPreamble(rawContent)) {
-          console.warn(`[SummarizeArticle:${provider}] Reasoning preamble detected, rejecting`);
-          await emitSummarizeLlmEvent({ provider, model, ok: false, durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, usage, reason: 'validate_reject' });
-          return null;
-        }
-
-        await emitSummarizeLlmEvent({ provider, model, ok: Boolean(rawContent), durationMs: Date.now() - llmStartMs, promptChars: llmPromptChars, usage, reason: rawContent ? '' : 'empty' });
-        return rawContent ? { summary: rawContent, model, tokens } : null;
+        if (requestedError) throw requestedError;
+        return null;
       },
       undefined,
       {
         // This cache key is intentionally provider-independent so a successful
         // summary can be reused across the client fallback chain. Provider-
         // local failures and in-flight work must not suppress another provider.
-        shouldFetch: () => isModelUsable(apiUrl, model),
+        shouldFetch: () => serverFallback || isModelUsable(apiUrl, model),
         cacheFailures: false,
-        inflightKey: `${cacheKey}:${provider}:${model}`,
+        inflightKey: `${cacheKey}:${provider}:${model}${serverFallback ? ':chain' : ''}`,
       },
     );
 
@@ -348,7 +413,7 @@ export async function summarizeArticle(
       return {
         summary: result.summary,
         model: result.model || model,
-        provider: isCached ? 'cache' : provider,
+        provider: isCached ? 'cache' : (result.provider || provider),
         tokens: isCached ? 0 : (result.tokens || 0),
         fallback: false,
         error: '',
