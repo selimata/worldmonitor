@@ -360,6 +360,28 @@ async function fetchPentagonPizzaAlert(pizzintWatchRows = [], cachedHours = null
   };
 }
 
+// scripts/wm-pizzint-local-writer.mjs stamps its writes with this and runs
+// every 2 min; ten minutes without one means it has stopped. While it is
+// fresh, its six-venue reading beats the one-venue fallback, so the fallback
+// is fetched but not published (validateFn below).
+const LOCAL_SOURCE_VERSION = 'worldmonitor.app-local';
+const LOCAL_FRESH_MS = 10 * 60 * 1000;
+let yieldToLocalWriter = false;
+
+async function localWriterIsFresh() {
+  const url = process.env.UPSTASH_REDIS_REST_URL;
+  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (!url || !token) return false;
+  try {
+    const body = await redisCommand(url, token, ['GET', CANONICAL_KEY], { label: 'PizzINT current GET' });
+    const seed = body.result ? JSON.parse(body.result)?._seed : null;
+    const ageMs = Date.now() - Number(seed?.fetchedAt);
+    return seed?.sourceVersion === LOCAL_SOURCE_VERSION && ageMs >= 0 && ageMs < LOCAL_FRESH_MS;
+  } catch {
+    return false;
+  }
+}
+
 async function fetchPizzint() {
   let raw = null;
   // Kept even when the rows carry no readings: their opening hours still
@@ -384,6 +406,7 @@ async function fetchPizzint() {
     // (observed 2026-09-29) or a row set with no readings at all (observed
     // 2026-10-20) — try the free pentagonpizzaalert.com fallback before
     // giving up.
+    yieldToLocalWriter = await localWriterIsFresh();
     return fetchPentagonPizzaAlert(pizzintWatchRows, await readHoursCache());
   }
 
@@ -417,6 +440,10 @@ runSeed('intelligence', 'pizzint', CANONICAL_KEY, fetchPizzint, {
   sourceVersion: 'pizzint',
   schemaVersion: 1,
   declareRecords: (data) => data?.pizzint?.locations?.length ?? 0,
+  validateFn: () => {
+    if (yieldToLocalWriter) console.log('[PizzINT] local writer\'s reading is fresh; fallback not published');
+    return !yieldToLocalWriter;
+  },
   maxStaleMin: 30,
 }).catch((err) => {
   const cause = err.cause ? ` (cause: ${err.cause.message || err.cause.code || err.cause})` : '';

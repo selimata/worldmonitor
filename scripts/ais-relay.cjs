@@ -7914,6 +7914,10 @@ function startScriptSeedLoop() {
 // ─────────────────────────────────────────────────────────────
 const PIZZINT_SEED_INTERVAL_MS = 10 * 60 * 1000; // 10 min
 const PIZZINT_SEED_TTL = 1800; // 30 min (3× interval)
+// scripts/wm-pizzint-local-writer.mjs stamps its writes with this and runs
+// every 2 min; ten minutes without one means it has stopped.
+const PIZZINT_LOCAL_SOURCE_VERSION = 'worldmonitor.app-local';
+const PIZZINT_LOCAL_FRESH_MS = 10 * 60 * 1000;
 const PIZZINT_REDIS_KEY = 'intelligence:pizzint:seed:v1';
 const PIZZINT_API = 'https://www.pizzint.watch/api/dashboard-data';
 // Opening hours cached from pizzint.watch's baselines; see pizzintWatchHoursTable.
@@ -8242,6 +8246,15 @@ async function seedPizzint() {
     // engages when it has nothing usable, so a healthy pizzint.watch always
     // wins and pentagonpizzaalert.com is never the ordinary path.
     if (!pizzint) {
+      // A fuller reading written from outside this loop (the BestTime-backed
+      // local writer, six venues) beats the one-venue fallback: leave it be
+      // while it is fresh, and take over again once it stops arriving.
+      const current = await upstashGet(PIZZINT_REDIS_KEY);
+      const localAgeMs = Date.now() - Number(current?._seed?.fetchedAt);
+      if (current?._seed?.sourceVersion === PIZZINT_LOCAL_SOURCE_VERSION && localAgeMs >= 0 && localAgeMs < PIZZINT_LOCAL_FRESH_MS) {
+        console.log(`[PizzINT] pizzint.watch unavailable; local writer's reading is ${Math.round(localAgeMs / 1000)}s old, fallback not published`);
+        return;
+      }
       try {
         const cachedHours = await upstashGet(PIZZINT_HOURS_KEY);
         pizzint = await fetchPentagonPizzaAlert(pizzintWatchRows, cachedHours);
