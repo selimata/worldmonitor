@@ -58,7 +58,8 @@ function stubProviders(groqStatus: number): string[] {
         : Response.json({ error: { message: "Rate limit reached" } }, { status: groqStatus });
     }
     if (url.includes("api.anthropic.com")) {
-      calls.push("anthropic");
+      const body = init?.body ?? (input instanceof Request ? await input.clone().text() : "{}");
+      calls.push(`anthropic:${JSON.parse(String(body)).model}`);
       return Response.json({
         id: "msg_test",
         type: "message",
@@ -108,9 +109,10 @@ describe("summarizeArticle server-side fallback for iOS", () => {
     expect(await summarize("ios")).toMatchObject({
       summary: CLAUDE_SUMMARY,
       provider: "anthropic",
+      model: "claude-haiku-5-5",
       status: "SUMMARIZE_STATUS_SUCCESS",
     });
-    expect(calls).toEqual(["openrouter", "groq", "anthropic"]);
+    expect(calls).toEqual(["openrouter", "groq", "anthropic:claude-haiku-5-5"]);
   });
 
   test("the requested provider's error survives when every provider fails", async () => {

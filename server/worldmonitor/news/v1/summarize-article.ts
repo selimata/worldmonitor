@@ -72,6 +72,9 @@ export function hasReasoningPreamble(text: string): boolean {
 // iOS app names a single provider and shows whatever comes back, so a dead
 // provider there means no summary at all. For it the server continues the chain.
 const FALLBACK_PROVIDERS = ['openrouter', 'groq', 'anthropic'];
+// The cheapest current Claude: a two-sentence summary does not need the chain's
+// default Sonnet, which costs 20x as much per token.
+const FALLBACK_CLAUDE_MODEL = 'claude-haiku-5-5';
 // The Edge runtime must start responding within 25s, so the requested provider
 // and the fallback share one budget below that.
 const CHAIN_BUDGET_MS = 22_000;
@@ -382,6 +385,7 @@ export async function summarizeArticle(
           maxTokens: 400,
           timeoutMs: CHAIN_BUDGET_MS - (Date.now() - startedAt),
           providerOrder: FALLBACK_PROVIDERS.filter((name) => name !== provider),
+          modelOverrides: { anthropic: FALLBACK_CLAUDE_MODEL },
           stage: 'summarize-article',
           validate: (content) => !['brief', 'analysis'].includes(mode)
             || (content.length >= 20 && !hasReasoningPreamble(content)),
