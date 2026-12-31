@@ -448,9 +448,9 @@ test('uppercase URL constants are included in the upstream inventory', () => {
 
 test('live HLS playback origins are observed with an explicit presentation exclusion', () => {
   const inventory = scanUpstreamHosts(rootDir);
-  assert.ok(inventory.some((entry) => entry.host === 'pe-fa-lp02a.9c9media.com'));
+  assert.ok(inventory.some((entry) => entry.host === 'n1ctsota.akamaized.net'));
   const manifest = loadManifest(rootDir);
-  const entry = manifest.entries.find((candidate) => candidate.host === 'pe-fa-lp02a.9c9media.com');
+  const entry = manifest.entries.find((candidate) => candidate.host === 'n1ctsota.akamaized.net');
   assert.equal(entry?.status, 'excluded');
   assert.match(entry?.attribution ?? '', /presentation-only HLS stream/);
 });

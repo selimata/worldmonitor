@@ -399,30 +399,89 @@ function buildStrategicWaterways() {
   });
 }
 
+/**
+ * Ids the shipped iOS catalog uses that the web registry does not. The app falls
+ * back to a video id compiled into the binary for any id missing here, and those
+ * have all gone offline, so serve each one from its closest registry entry.
+ */
+const IOS_CHANNEL_ALIASES: Readonly<Record<string, string>> = {
+  'sky-arabia': 'sky-news-arabia',
+};
+const IOS_WEBCAM_ALIASES: readonly { id: string; city: string; country: string; source: string }[] = [
+  { id: 'iran-tehran', city: 'Tehran', country: 'Iran', source: 'middle-east' },
+  { id: 'iran-telaviv', city: 'Tel Aviv', country: 'Israel', source: 'tel-aviv' },
+  { id: 'iran-jerusalem', city: 'Jerusalem', country: 'Israel', source: 'jerusalem' },
+  { id: 'iran-multicam', city: 'Middle East', country: 'Multi', source: 'middle-east' },
+  { id: 'tehran', city: 'Tehran', country: 'Iran', source: 'middle-east' },
+];
+
+/**
+ * The app labels its open button with the HLS host ("Open in cbsn-us.cbsnstream…")
+ * but says "Open in YouTube" when it only gets a video id. So a channel with a
+ * video id is sent without HLS, except where the video is no substitute: Fox News'
+ * is LiveNOW from FOX, a different channel, and Euronews' refuses embedding in at
+ * least some countries (player error 150 from Türkiye).
+ */
+const IOS_KEEP_HLS: ReadonlySet<string> = new Set(['fox-news', 'euronews']);
+
+/**
+ * Channels of the iOS catalog that do play HLS. They go through a redirect on our
+ * own domain, so the button reads "Open in worldmonitorapp.com" and not a CDN host.
+ * The manifests are in monitor-landing-web, pages/api/live/[id].ts: when one
+ * changes in DIRECT_HLS_MAP, change it there too.
+ */
+const IOS_BRANDED_HLS: ReadonlySet<string> = new Set([
+  'bbc-news', 'cbs-news', 'euronews', 'fox-news', 'kan-11', 'tagesschau24',
+]);
+const brandedHlsUrl = (id: string) => `https://www.worldmonitorapp.com/live/${id}.m3u8`;
+
+/**
+ * Not in the web registry (UK only), but the shipped app always shows a BBC card
+ * and would otherwise play an old recording compiled into the binary as live.
+ */
+const IOS_ONLY_CHANNELS = [{
+  id: 'bbc-news',
+  name: 'BBC News',
+  region: 'eu',
+  hlsUrl: brandedHlsUrl('bbc-news'),
+}];
+
 function buildYoutubeSources() {
   const regionOf = new Map<string, string>();
   for (const group of OPTIONAL_CHANNEL_REGIONS) {
     for (const id of group.channelIds) regionOf.set(id, group.key);
   }
 
+  const newsChannels = OPTIONAL_LIVE_CHANNELS.map((c) => {
+    const hls = !c.fallbackVideoId || IOS_KEEP_HLS.has(c.id) ? c.hlsUrl ?? DIRECT_HLS_MAP[c.id] : undefined;
+    return {
+      id: c.id,
+      name: c.name,
+      ...(regionOf.has(c.id) ? { region: regionOf.get(c.id) } : {}),
+      ...(c.fallbackVideoId ? { videoId: c.fallbackVideoId } : {}),
+      ...(hls ? { hlsUrl: IOS_BRANDED_HLS.has(c.id) ? brandedHlsUrl(c.id) : hls } : {}),
+    };
+  });
+  const webcamFeeds = WEBCAM_FEEDS.map((f) => ({
+    id: f.id,
+    city: f.city,
+    country: f.country,
+    region: f.region,
+    videoId: f.fallbackVideoId,
+  }));
+
   return {
-    newsChannels: OPTIONAL_LIVE_CHANNELS.map((c) => {
-      const hls = c.hlsUrl ?? DIRECT_HLS_MAP[c.id];
-      return {
-        id: c.id,
-        name: c.name,
-        ...(regionOf.has(c.id) ? { region: regionOf.get(c.id) } : {}),
-        ...(c.fallbackVideoId ? { videoId: c.fallbackVideoId } : {}),
-        ...(hls ? { hlsUrl: hls } : {}),
-      };
-    }),
-    webcamFeeds: WEBCAM_FEEDS.map((f) => ({
-      id: f.id,
-      city: f.city,
-      country: f.country,
-      region: f.region,
-      videoId: f.fallbackVideoId,
-    })),
+    newsChannels: [
+      ...newsChannels,
+      ...IOS_ONLY_CHANNELS,
+      ...Object.entries(IOS_CHANNEL_ALIASES).flatMap(([id, source]) =>
+        newsChannels.filter((c) => c.id === source).map((c) => ({ ...c, id }))),
+    ],
+    webcamFeeds: [
+      ...webcamFeeds,
+      ...IOS_WEBCAM_ALIASES.flatMap(({ id, city, country, source }) =>
+        webcamFeeds.filter((f) => f.id === source).map((f) => ({ ...f, id, city, country }))),
+    ],
   };
 }
 

@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import handler from './embed.js';
 
@@ -59,4 +60,22 @@ test('does not accept wildcard parentOrigin query parameter', async () => {
   const html = await response.text();
   assert.equal(html.includes('parentOrigin="*"'), false);
   assert.match(html, /parentOrigin="https:\/\/worldmonitor\.app"/);
+});
+
+test('inline player script carries the nonce the site-wide CSP allows', async () => {
+  const html = await (await handler(makeRequest('?videoId=iEpJwprxDdk'))).text();
+  const nonce = html.match(/<script nonce="([^"]+)">/)?.[1];
+  assert.ok(nonce, 'inline script has no nonce');
+  assert.equal(/<script>/.test(html), false);
+
+  const { headers } = JSON.parse(readFileSync(new URL('../../vercel.json', import.meta.url), 'utf8'));
+  const siteWide = headers.find((h) => h.source.startsWith('/((?!docs|embed'));
+  const csp = siteWide.headers.find((h) => h.key === 'Content-Security-Policy').value;
+  assert.ok(csp.includes(`'nonce-${nonce}'`));
+});
+
+test('uses its own origin when loaded top-level without an origin parameter', async () => {
+  const request = new Request('https://worldmonitorios.vercel.app/api/youtube/embed?videoId=iEpJwprxDdk');
+  const html = await (await handler(request)).text();
+  assert.match(html, /playerVars:\{[^}]*origin:"https:\/\/worldmonitorios\.vercel\.app"/);
 });
