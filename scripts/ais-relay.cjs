@@ -7954,17 +7954,29 @@ function pizzintWatchHasReadings(rawData) {
 // averaged over OPEN locations only — a closed store reports 0 popularity and
 // would otherwise drag the index down overnight. Spikes add a flat bonus per
 // spiking location before the DEFCON banding.
+// The iOS model decodes recordedAt as a non-optional Date and the two readings
+// as Int; one row that fails either drops the WHOLE response on the device
+// (2026-12-31: closed BestTime rows with recordedAt "" left the app on a
+// day-old copy). Every writer of this key goes through these.
+function pizzintIso(value, fallbackMs) {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return new Date(Number.isFinite(ms) ? ms : fallbackMs).toISOString();
+}
+function pizzintInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0;
+}
+
 function projectPizzintWatch(rawData) {
   const locations = rawData.map((d) => ({
     placeId: d.place_id || '',
     name: d.name || '',
     address: d.address || '',
-    currentPopularity: typeof d.current_popularity === 'number' ? d.current_popularity : 0,
-    percentageOfUsual: typeof d.percentage_of_usual === 'number' ? d.percentage_of_usual : 0,
+    currentPopularity: pizzintInt(d.current_popularity),
+    percentageOfUsual: pizzintInt(d.percentage_of_usual),
     isSpike: !!d.is_spike,
     spikeMagnitude: typeof d.spike_magnitude === 'number' ? d.spike_magnitude : 0,
     dataSource: d.data_source || '',
-    recordedAt: d.recorded_at || '',
+    recordedAt: pizzintIso(d.recorded_at, Date.now()),
     dataFreshness: d.data_freshness === 'fresh' ? 'DATA_FRESHNESS_FRESH' : 'DATA_FRESHNESS_STALE',
     isClosedNow: !!d.is_closed_now,
     lat: d.lat ?? 0,
@@ -8224,6 +8236,8 @@ function pizzintProblem(current, nowMs) {
   if (!(ageMs >= 0) || ageMs > PIZZINT_MAX_AGE_MS) {
     return `veri eski (${Number.isFinite(ageMs) ? Math.round(ageMs / 60000) : '?'} dk)`;
   }
+  const undecodable = pizzintUndecodableField(current.data.pizzint);
+  if (undecodable) return `uygulamanın çözemeyeceği alan: ${undecodable}`;
   if (locations.some((l) => l.dataSource === 'pentagonpizzaalert.com')) {
     return `yedek kaynak yayında (pentagonpizzaalert.com, ${locations.length} mekân)`;
   }
@@ -8233,6 +8247,28 @@ function pizzintProblem(current, nowMs) {
   }
   if (locations.length < PIZZINT_EXPECTED_VENUES) {
     return `${locations.length} mekân var (beklenen ${PIZZINT_EXPECTED_VENUES})`;
+  }
+  return null;
+}
+
+/** Names the first field the iOS decoder would reject, or null. Mirrors
+ *  PizzIntStatus / PizzIntLocation in the app (PizzIntModels.swift). */
+function pizzintUndecodableField(pizzint) {
+  const int = (v) => Number.isInteger(v);
+  for (const k of ['defconLevel', 'aggregateActivity', 'activeSpikes', 'locationsMonitored', 'locationsOpen']) {
+    if (!int(pizzint[k])) return k;
+  }
+  if (typeof pizzint.defconLabel !== 'string' || typeof pizzint.dataFreshness !== 'string') return 'defconLabel/dataFreshness';
+  if (typeof pizzint.updatedAt !== 'number' || !Number.isFinite(pizzint.updatedAt)) return 'updatedAt';
+  for (const l of pizzint.locations) {
+    const where = (f) => `${l?.name || '?'} → ${f}`;
+    if (!l || typeof l !== 'object') return 'locations[]';
+    for (const k of ['placeId', 'name', 'address', 'dataSource', 'dataFreshness']) if (typeof l[k] !== 'string') return where(k);
+    if (typeof l.recordedAt !== 'string' || !Number.isFinite(Date.parse(l.recordedAt))) return where('recordedAt');
+    if (l.currentPopularity != null && !int(l.currentPopularity)) return where('currentPopularity');
+    if (!int(l.percentageOfUsual)) return where('percentageOfUsual');
+    for (const k of ['isSpike', 'isClosedNow']) if (typeof l[k] !== 'boolean') return where(k);
+    for (const k of ['lat', 'lng']) if (typeof l[k] !== 'number' || !Number.isFinite(l[k])) return where(k);
   }
   return null;
 }

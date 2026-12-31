@@ -369,10 +369,14 @@ test('with pizzint.watch fully down and a cold cache, the static snapshot closes
 
 const OPS_ENV = { OPS_TELEGRAM_BOT_TOKEN: 'bot-token', OPS_TELEGRAM_CHAT_ID: '42' };
 const alarmKey = 'intelligence:pizzint:alarm:v1';
-function localReading(state, ageMs, venues = 6) {
-  const locations = Array.from({ length: venues }, (_, i) => ({ placeId: `v${i}`, name: `Venue ${i}`, dataSource: 'besttime', isClosedNow: false }));
+function localReading(state, ageMs, venues = 6, rowPatch = {}) {
+  const locations = Array.from({ length: venues }, (_, i) => ({
+    placeId: `v${i}`, name: `Venue ${i}`, address: 'x', currentPopularity: 10, percentageOfUsual: 80, isSpike: false, spikeMagnitude: 0,
+    dataSource: 'besttime', recordedAt: '2026-09-25T23:30:00.000Z', dataFreshness: 'DATA_FRESHNESS_FRESH', isClosedNow: false, lat: 38.8, lng: -77, ...rowPatch,
+  }));
+  const pizzint = { defconLevel: 5, defconLabel: 'Normal Activity', aggregateActivity: 10, activeSpikes: 0, locationsMonitored: venues, locationsOpen: venues, updatedAt: state.now - ageMs, dataFreshness: 'DATA_FRESHNESS_FRESH', locations };
   state.cache.set(payloadKey, {
-    data: { _seed: { fetchedAt: state.now - ageMs, recordCount: venues, sourceVersion: 'worldmonitor.app-local', schemaVersion: 1, state: 'OK' }, data: { pizzint: { locations }, tensionPairs: [] } },
+    data: { _seed: { fetchedAt: state.now - ageMs, recordCount: venues, sourceVersion: 'worldmonitor.app-local', schemaVersion: 1, state: 'OK' }, data: { pizzint, tensionPairs: [] } },
     expiresAt: state.now + 1_800_000,
   });
 }
@@ -439,4 +443,27 @@ test('the watchdog flags a short or unread venue list whoever wrote it, and stay
   await off.seed();
   assert.deepEqual(off.state.telegram, []);
   assert.equal(off.state.cache.has(alarmKey), false);
+});
+
+test('a reading the iOS decoder would reject (empty recordedAt, fractional Int) raises the alarm and names the field', async () => {
+  const { state, seed } = harness(OPS_ENV);
+  blindSource(state);
+  localReading(state, 60_000, 6, { recordedAt: '' });
+  await seed();
+  assert.match(state.telegram[0].text, /çözemeyeceği alan: Venue 0 → recordedAt/);
+
+  const other = harness(OPS_ENV);
+  blindSource(other.state);
+  localReading(other.state, 60_000, 6, { percentageOfUsual: 91.5 });
+  await other.seed();
+  assert.match(other.state.telegram[0].text, /Venue 0 → percentageOfUsual/);
+});
+
+test('pizzint.watch rows without a timestamp or with fractional readings are published in a shape iOS decodes', async () => {
+  const { state, seed } = harness(OPS_ENV);
+  state.source = { success: true, data: [{ place_id: 'a', name: 'A', current_popularity: 40.6, percentage_of_usual: 133.3, data_source: 'live', data_freshness: 'fresh' }] };
+  await seed();
+  const row = state.cache.get(payloadKey).data.data.pizzint.locations[0];
+  assert.equal(row.recordedAt, new Date(state.now).toISOString());
+  assert.deepEqual([row.currentPopularity, row.percentageOfUsual], [41, 133]);
 });

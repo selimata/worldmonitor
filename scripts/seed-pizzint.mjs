@@ -48,17 +48,27 @@ function hasReadings(rows) {
     || (Array.isArray(d?.sparkline_24h) && d.sparkline_24h.some((p) => measured(p?.current_popularity))));
 }
 
+// The iOS model decodes recordedAt as a non-optional Date and the two readings
+// as Int; one row that fails either drops the whole response on the device.
+function isoOr(value, fallbackMs) {
+  const ms = typeof value === 'string' ? Date.parse(value) : NaN;
+  return new Date(Number.isFinite(ms) ? ms : fallbackMs).toISOString();
+}
+function intOr0(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0;
+}
+
 function projectLocations(rows) {
   return rows.map((d) => ({
     placeId: d.place_id || '',
     name: d.name || '',
     address: d.address || '',
-    currentPopularity: typeof d.current_popularity === 'number' ? d.current_popularity : 0,
-    percentageOfUsual: typeof d.percentage_of_usual === 'number' ? d.percentage_of_usual : 0,
+    currentPopularity: intOr0(d.current_popularity),
+    percentageOfUsual: intOr0(d.percentage_of_usual),
     isSpike: !!d.is_spike,
     spikeMagnitude: typeof d.spike_magnitude === 'number' ? d.spike_magnitude : 0,
     dataSource: d.data_source || '',
-    recordedAt: d.recorded_at || '',
+    recordedAt: isoOr(d.recorded_at, Date.now()),
     dataFreshness: d.data_freshness === 'fresh' ? 'DATA_FRESHNESS_FRESH' : 'DATA_FRESHNESS_STALE',
     isClosedNow: !!d.is_closed_now,
     lat: d.lat ?? 0,
