@@ -136,3 +136,62 @@ describe("summarizeArticle server-side fallback for iOS", () => {
     expect(calls).toEqual(["openrouter"]);
   });
 });
+
+describe("summarizeArticle story analysis for iOS", () => {
+  const HEADLINE = "A headline that needs a summary";
+  const SNIPPET = "The regional governor said rescue teams reached the site within the hour.";
+  const ANALYSIS = "Rescue teams reached the site.\n\nIt matters.\n\nWatch the inquiry.";
+
+  function stubDigest(digest: unknown) {
+    const prompts: string[] = [];
+    const cache = new Map<string, string>();
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://redis.test/get/")) {
+        const key = decodeURIComponent(url.slice("https://redis.test/get/".length));
+        if (key.endsWith("news:digest:v1:full:en")) return Response.json({ result: digest ? JSON.stringify(digest) : null });
+        return Response.json({ result: cache.get(key) ?? null });
+      }
+      if (url === "https://redis.test/" && init?.method === "POST") {
+        const command = JSON.parse(String(init.body)) as string[];
+        if (command[0] === "SET") cache.set(command[1]!, command[2]!);
+        return Response.json({ result: "OK" });
+      }
+      if (url.includes("openrouter.ai") && init?.method === "POST") {
+        prompts.push((JSON.parse(String(init.body)) as { messages: { content: string }[] }).messages.map((m) => m.content).join("\n"));
+        return Response.json({ choices: [{ message: { content: ANALYSIS } }], usage: { total_tokens: 9 } });
+      }
+      return Response.json({ result: null });
+    }) as typeof fetch;
+    return { prompts, cache };
+  }
+
+  const digest = { categories: { world: { items: [
+    { title: "Another story", snippet: "Unrelated text about something else entirely." },
+    { title: HEADLINE, snippet: SNIPPET },
+  ] } } };
+
+  test("the digest's description grounds a three-paragraph analysis, paragraph breaks intact", async () => {
+    const { prompts } = stubDigest(digest);
+    expect(await summarize("ios")).toMatchObject({ summary: ANALYSIS, status: "SUMMARIZE_STATUS_SUCCESS" });
+    expect(prompts[0]).toContain("3 short paragraphs");
+    expect(prompts[0]).toContain(SNIPPET);
+    expect(prompts[0]).not.toContain("Unrelated text");
+  });
+
+  test("a story without a description keeps the two-sentence brief", async () => {
+    const { prompts } = stubDigest(null);
+    await summarize("ios");
+    expect(prompts[0]).toContain("2 concise sentences MAX");
+  });
+
+  test("the web keeps its brief and does not share the iOS cache row", async () => {
+    const { prompts, cache } = stubDigest(digest);
+    await summarize("ios");
+    expect(await summarize()).toMatchObject({ status: "SUMMARIZE_STATUS_SUCCESS" });
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("2 concise sentences MAX");
+    expect([...cache.keys()].filter((key) => key.includes("summary:"))).toHaveLength(2);
+    expect(await summarize("ios")).toMatchObject({ summary: ANALYSIS, provider: "cache", status: "SUMMARIZE_STATUS_CACHED" });
+  });
+});
